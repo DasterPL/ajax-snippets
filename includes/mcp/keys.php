@@ -276,6 +276,23 @@ function ajax_snippets_mcp_verify_admin_request(WP_REST_Request $request)
     $payload  = $request->get_method() . "\n" . $request->get_route() . "\n"
               . $ts . "\n" . $nonceB64 . "\n" . $bodyHash;
 
+    // A bound request names, inside the signature, the site it is meant for.
+    // Without that, a request seen on one site verifies on every site trusting
+    // the same key. Unbound requests stay accepted while older bridges exist;
+    // define AJAX_SNIPPETS_MCP_REQUIRE_BOUND_SIG in wp-config.php to refuse them.
+    $aud = strtolower((string) $request->get_header('x_auth_aud'));
+    if ($aud !== '') {
+        $ownFp = strtolower((string) get_option(AJAX_SNIPPETS_MCP_OPT_FP, ''));
+        if ($ownFp === '' || !hash_equals($ownFp, $aud)) {
+            throw new \RuntimeException(
+                'Request is addressed to a different site. If this site re-registered recently, run sync_site and retry.'
+            );
+        }
+        $payload .= "\n" . $aud;
+    } elseif (defined('AJAX_SNIPPETS_MCP_REQUIRE_BOUND_SIG') && AJAX_SNIPPETS_MCP_REQUIRE_BOUND_SIG) {
+        throw new \RuntimeException('Unbound request refused. Update the MCP bridge.');
+    }
+
     if (!sodium_crypto_sign_verify_detached($sig, $payload, $pubkey)) {
         throw new \RuntimeException('Signature does not verify.');
     }

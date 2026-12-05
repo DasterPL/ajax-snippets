@@ -46,6 +46,14 @@ add_filter('rest_authentication_errors', 'ajax_snippets_mcp_suppress_wp_rest_aut
  */
 function ajax_snippets_mcp_current_rest_route()
 {
+    // Core dispatches from this query var, and it can differ from the URL (a
+    // request body may set it). Judge the route that will actually run.
+    if (isset($GLOBALS['wp']->query_vars['rest_route'])
+        && is_string($GLOBALS['wp']->query_vars['rest_route'])
+        && $GLOBALS['wp']->query_vars['rest_route'] !== '') {
+        return '/' . ltrim($GLOBALS['wp']->query_vars['rest_route'], '/');
+    }
+
     if (!isset($_SERVER['REQUEST_URI'])) {
         return '';
     }
@@ -89,6 +97,12 @@ function ajax_snippets_mcp_suppress_wp_rest_auth_for_our_routes($result)
     // route could smuggle it through an unrelated query parameter and get this
     // filter to wipe another security plugin's REST authentication error.
     if (strpos($route, $ns) !== 0) {
+        return $result;
+    }
+
+    // A failed cookie nonce is core's CSRF check for a logged-in browser. Our
+    // callers never use cookies, so this error is never ours to clear.
+    if (is_wp_error($result) && $result->get_error_code() === 'rest_cookie_invalid_nonce') {
         return $result;
     }
 

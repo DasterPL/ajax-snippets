@@ -17,6 +17,7 @@ rsync -av \
   --exclude 'composer.json' \
   --exclude 'composer.lock' \
   --exclude 'node_modules' \
+  --exclude 'tests' \
   ./ "build/${PLUGIN_SLUG}/"
 
 (cd build && zip -r "../${ZIP_NAME}" "${PLUGIN_SLUG}")

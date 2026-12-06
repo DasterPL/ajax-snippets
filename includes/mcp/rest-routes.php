@@ -7,6 +7,7 @@ defined('ABSPATH') || exit;
  * all running with administrator capability after switch_to_user().
  *
  *   POST /wp-json/ajax-snippets/v1/execute
+ *   POST /wp-json/ajax-snippets/v1/execute-read-only  (same, changes rolled back: read-only.php)
  *   POST /wp-json/ajax-snippets/v1/batch/init
  *   POST /wp-json/ajax-snippets/v1/batch/next
  *   GET  /wp-json/ajax-snippets/v1/batch/status
@@ -46,6 +47,14 @@ add_filter('rest_authentication_errors', 'ajax_snippets_mcp_suppress_wp_rest_aut
  */
 function ajax_snippets_mcp_current_rest_route()
 {
+    // Core dispatches from this query var, and it can differ from the URL (a
+    // request body may set it). Judge the route that will actually run.
+    if (isset($GLOBALS['wp']->query_vars['rest_route'])
+        && is_string($GLOBALS['wp']->query_vars['rest_route'])
+        && $GLOBALS['wp']->query_vars['rest_route'] !== '') {
+        return '/' . ltrim($GLOBALS['wp']->query_vars['rest_route'], '/');
+    }
+
     if (!isset($_SERVER['REQUEST_URI'])) {
         return '';
     }
@@ -92,6 +101,12 @@ function ajax_snippets_mcp_suppress_wp_rest_auth_for_our_routes($result)
         return $result;
     }
 
+    // A failed cookie nonce is core's CSRF check for a logged-in browser. Our
+    // callers never use cookies, so this error is never ours to clear.
+    if (is_wp_error($result) && $result->get_error_code() === 'rest_cookie_invalid_nonce') {
+        return $result;
+    }
+
     // The public /sync endpoint authenticates nothing of its own; let it through
     // so server-level Basic Auth (staging) doesn't surface as a WP 401. Matched
     // by EXACT route, never a substring, so it can't blanket-suppress auth.
@@ -118,6 +133,14 @@ function ajax_snippets_mcp_register_rest_routes()
     register_rest_route(AJAX_SNIPPETS_MCP_REST_NS, '/execute', [
         'methods'             => 'POST',
         'callback'            => 'ajax_snippets_mcp_rest_execute',
+        'permission_callback' => 'ajax_snippets_mcp_rest_permission',
+    ]);
+    // A separate route rather than a body flag: a plugin that predates read-only
+    // answers 404 instead of running the snippet with writes, and the signature
+    // covers the route, so a read-only request cannot be replayed to /execute.
+    register_rest_route(AJAX_SNIPPETS_MCP_REST_NS, '/execute-read-only', [
+        'methods'             => 'POST',
+        'callback'            => 'ajax_snippets_mcp_rest_execute_read_only',
         'permission_callback' => 'ajax_snippets_mcp_rest_permission',
     ]);
     register_rest_route(AJAX_SNIPPETS_MCP_REST_NS, '/batch/init', [
@@ -275,21 +298,30 @@ function ajax_snippets_mcp_with_runner(WP_REST_Request $request, $action, $code,
     }
 }
 
-function ajax_snippets_mcp_rest_execute(WP_REST_Request $request)
+function ajax_snippets_mcp_rest_execute(WP_REST_Request $request, $read_only = false)
 {
     $body = $request->get_json_params();
     $code = is_array($body) && isset($body['code']) ? (string) $body['code'] : '';
     if ($code === '') {
         return new WP_REST_Response(['ok' => false, 'error' => ['message' => 'Empty code']], 422);
     }
-    return ajax_snippets_mcp_with_runner($request, 'execute', $code, function () use ($code) {
-        $result = ajax_snippets_core_execute($code);
+    $action = $read_only ? 'execute_read_only' : 'execute';
+    return ajax_snippets_mcp_with_runner($request, $action, $code, function () use ($code, $read_only) {
+        $result = $read_only
+            ? ajax_snippets_readonly_run(function () use ($code) { return ajax_snippets_core_execute($code); })
+            : ajax_snippets_core_execute($code);
         return [
-            'ok'     => true,
-            'output' => $result['output'],
-            'return' => $result['return'],
+            'ok'        => true,
+            'output'    => $result['output'],
+            'return'    => $result['return'],
+            'read_only' => $read_only,
         ];
     });
+}
+
+function ajax_snippets_mcp_rest_execute_read_only(WP_REST_Request $request)
+{
+    return ajax_snippets_mcp_rest_execute($request, true);
 }
 
 function ajax_snippets_mcp_rest_batch_init(WP_REST_Request $request)

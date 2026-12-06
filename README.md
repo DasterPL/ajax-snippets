@@ -58,6 +58,22 @@ When revealed, the admin menu adds three pages:
 - **Items / AJAX**: how many items per request.
 - **Pause/Resume**: pause and continue after a page refresh.
 
+## Read-only runs (MCP)
+
+`POST /wp-json/ajax-snippets/v1/execute-read-only` runs a snippet like
+`/execute`, but inside a MySQL transaction that is always rolled back
+(`includes/mcp/read-only.php`). For the duration of the run, statements that
+would commit (DDL, `COMMIT`, `LOCK TABLES`, `SET autocommit`, `INTO OUTFILE`)
+are refused, `wp_mail()` sends nothing, outgoing WP HTTP requests fail,
+`WP_Filesystem` cannot write and the object cache is a throwaway in-memory one.
+A database with any non-InnoDB table is refused.
+
+Not covered: PHP's own I/O (`file_put_contents`, `mail()`, curl, `exec`), a
+second database connection, and object cache drop-ins that bypass
+`$wp_object_cache`. It is for diagnosis, not a sandbox.
+
+Check against a throwaway install: `php tests/read-only-check.php /path/to/wordpress`.
+
 ## Local storage
 
 Editor contents are stored in the browser `localStorage`.

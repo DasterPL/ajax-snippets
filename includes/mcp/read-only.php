@@ -14,8 +14,10 @@ defined('ABSPATH') || exit;
  *   - $wp_filesystem / WP_Filesystem() can read but not write;
  *   - the object cache is swapped for an empty in-memory one, so writes never
  *     reach a persistent cache (Redis, Memcached) behind a drop-in.
- * A database with any non-InnoDB table is refused up front: MyISAM ignores
- * ROLLBACK.
+ * Tables that are not InnoDB (MyISAM, MEMORY, ...) ignore ROLLBACK, so any
+ * statement other than a plain read that names one is refused; reading them works.
+ * shortcut: a trigger on an InnoDB table that writes into such a table is not
+ * seen; check triggers if that ever matters.
  *
  * shortcut: PHP's own I/O is not covered — file_put_contents/fopen/unlink/
  * error_log, mail(), PHPMailer used directly, curl/fsockopen, exec, a second
@@ -38,18 +40,13 @@ if (!function_exists('ajax_snippets_readonly_run')) {
         global $wpdb;
 
         $others = $wpdb->get_col(
-            "SELECT CONCAT(TABLE_NAME, ' (', IFNULL(ENGINE, '?'), ')') FROM information_schema.TABLES"
+            "SELECT TABLE_NAME FROM information_schema.TABLES"
             . " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND IFNULL(ENGINE, '') <> 'InnoDB'"
         );
         if ($wpdb->last_error !== '') {
             throw new \RuntimeException('Read-only refused: cannot check table engines: ' . $wpdb->last_error);
         }
-        if ($others) {
-            throw new \RuntimeException(
-                'Read-only refused: these tables are not InnoDB and would ignore the rollback: '
-                . implode(', ', array_slice($others, 0, 20)) . (count($others) > 20 ? ', ...' : '')
-            );
-        }
+        $GLOBALS['ajax_snippets_readonly_nontx'] = array_map('strval', (array) $others);
 
         if ($wpdb->query('START TRANSACTION') === false) {
             throw new \RuntimeException('Read-only refused: START TRANSACTION failed: ' . $wpdb->last_error);
@@ -81,6 +78,7 @@ if (!function_exists('ajax_snippets_readonly_run')) {
             }
             $GLOBALS['wp_object_cache'] = $cache;
             $GLOBALS['wp_filesystem']   = $fs;
+            unset($GLOBALS['ajax_snippets_readonly_nontx']);
         }
     }
 
@@ -99,6 +97,16 @@ if (!function_exists('ajax_snippets_readonly_run')) {
         }
         if (!$ok) {
             throw new \RuntimeException('Read-only: statement refused: ' . substr($q, 0, 120));
+        }
+        // Anything but a plain read may write; on a table that ignores ROLLBACK that write would stay.
+        if (!preg_match('~^(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN|SET)\b~i', $q)) {
+            foreach ($GLOBALS['ajax_snippets_readonly_nontx'] ?? [] as $table) {
+                if (preg_match('~(?<![A-Za-z0-9_$])' . preg_quote($table, '~') . '(?![A-Za-z0-9_$])~i', $q)) {
+                    throw new \RuntimeException(
+                        'Read-only: statement refused: ' . $table . ' is not InnoDB and would keep the change: ' . substr($q, 0, 120)
+                    );
+                }
+            }
         }
         return $query;
     }

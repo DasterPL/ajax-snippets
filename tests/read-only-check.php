@@ -115,16 +115,33 @@ check('object cache writes stay in the run', wp_cache_get('ro_key', 'ro_group') 
 update_option('ajax_snippets_ro_probe', 'kept');
 check('autocommit back after the run', db_option('ajax_snippets_ro_probe') === 'kept');
 
-// MyISAM is refused before anything runs.
+// A table that ignores ROLLBACK can be read, never written; the rest of the run works as usual.
 $wpdb->query('CREATE TABLE ajax_snippets_ro_myisam (id INT) ENGINE=MyISAM');
-$msg = '';
-try {
-    ro('return 1;');
-} catch (\RuntimeException $e) {
-    $msg = $e->getMessage();
+$wpdb->query('CREATE TABLE ajax_snippets_ro_mem (id INT) ENGINE=MEMORY');
+$wpdb->query('INSERT INTO ajax_snippets_ro_myisam VALUES (1)');
+check('MyISAM present: reads work', (int) ro("global \$wpdb; return \$wpdb->get_var('SELECT COUNT(*) FROM ajax_snippets_ro_myisam');") === 1);
+ro("update_option('ajax_snippets_ro_probe', 'myisam');");
+check('MyISAM present: InnoDB writes still rolled back', db_option('ajax_snippets_ro_probe') === 'kept');
+foreach ([
+    'INSERT INTO ajax_snippets_ro_myisam VALUES (2)',
+    'UPDATE `ajax_snippets_ro_myisam` SET id = 3',
+    'DELETE FROM ajax_snippets_ro_mem',
+    'REPLACE INTO ajax_snippets_ro_mem VALUES (4)',
+    "UPDATE {$wpdb->options} o JOIN ajax_snippets_ro_myisam m ON m.id = 1 SET m.id = 5",
+] as $sql) {
+    $threw = false;
+    try {
+        ro("global \$wpdb; \$wpdb->query(" . var_export($sql, true) . ");");
+    } catch (\RuntimeException $e) {
+        $threw = strpos($e->getMessage(), 'not InnoDB') !== false;
+    }
+    check("non-InnoDB write refused: $sql", $threw);
 }
+check('MyISAM row untouched', (int) $wpdb->get_var('SELECT COUNT(*) FROM ajax_snippets_ro_myisam WHERE id = 1') === 1
+    && (int) $wpdb->get_var('SELECT COUNT(*) FROM ajax_snippets_ro_myisam') === 1);
+check('similar name is not matched', ro("global \$wpdb; return \$wpdb->query(\"UPDATE {\$wpdb->options} SET option_value = 'x' WHERE option_name = 'ajax_snippets_ro_myisam_x'\");") === 0);
 $wpdb->query('DROP TABLE ajax_snippets_ro_myisam');
-check('MyISAM table refused', strpos($msg, 'ajax_snippets_ro_myisam') !== false);
+$wpdb->query('DROP TABLE ajax_snippets_ro_mem');
 
 delete_option('ajax_snippets_ro_probe');
 delete_option('ajax_snippets_ro_new');

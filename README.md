@@ -66,9 +66,10 @@ When revealed, the admin menu adds three pages:
 would commit (DDL, `COMMIT`, `LOCK TABLES`, `SET autocommit`, `INTO OUTFILE`)
 are refused, `wp_mail()` sends nothing, outgoing WP HTTP requests fail,
 `WP_Filesystem` cannot write and the object cache is a throwaway in-memory one.
-A database with any non-InnoDB table is refused.
+Tables that are not InnoDB (MyISAM, MEMORY) ignore the rollback: they can be
+read, and any other statement that names one is refused.
 
-Not covered: PHP's own I/O (`file_put_contents`, `mail()`, curl, `exec`), a
+Not covered: a trigger on an InnoDB table that writes into a non-InnoDB one, PHP's own I/O (`file_put_contents`, `mail()`, curl, `exec`), a
 second database connection, and object cache drop-ins that bypass
 `$wp_object_cache`. It is for diagnosis, not a sandbox.
 

@@ -67,10 +67,24 @@ would commit (DDL, `COMMIT`, `LOCK TABLES`, `SET autocommit`, `INTO OUTFILE`)
 are refused, `wp_mail()` sends nothing, outgoing WP HTTP requests fail,
 `WP_Filesystem` cannot write and the object cache is a throwaway in-memory one.
 Tables that are not InnoDB (MyISAM, MEMORY) ignore the rollback: they can be
-read, and any other statement that names one is refused.
+read, and any other statement that names one is refused. A write on a database
+connection other than the transaction's (after a reconnect) is refused.
 
-Not covered: a trigger on an InnoDB table that writes into a non-InnoDB one, PHP's own I/O (`file_put_contents`, `mail()`, curl, `exec`), a
-second database connection, and object cache drop-ins that bypass
+PHP's own I/O (`includes/mcp/read-only-io.php`), for all code the run reaches:
+`file://` can read but not write, create, rename or delete; the http, https,
+ftp and data stream wrappers are off; curl is pointed at a dead local proxy
+through the environment. Before the run the snippet's own source is checked and
+refused if it calls what the runtime cannot stop: processes (`exec`, backticks),
+sockets, `mail()`, curl, other database connections or `$wpdb->dbh`, stream
+wrapper and ini changes, hook removal, `eval`, and functions called by a name
+computed at runtime. The REST route keeps all of this on after the rollback
+until the request ends, so shutdown hooks and deferred emails write and send
+nothing; only the audit row and its cron event get through.
+
+Not covered: a trigger on an InnoDB table that writes into a non-InnoDB one,
+code that sets `CURLOPT_PROXY` itself or a host without `putenv()`, a
+callback-taking builtin given a name assembled at runtime, a plugin's own
+Redis/Memcached client, and object cache drop-ins that bypass
 `$wp_object_cache`. It is for diagnosis, not a sandbox.
 
 Check against a throwaway install: `php tests/read-only-check.php /path/to/wordpress`.

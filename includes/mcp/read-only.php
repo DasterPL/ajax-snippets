@@ -19,13 +19,15 @@ defined('ABSPATH') || exit;
  * shortcut: a trigger on an InnoDB table that writes into such a table is not
  * seen; check triggers if that ever matters.
  *
- * shortcut: PHP's own I/O is not covered — file_put_contents/fopen/unlink/
- * error_log, mail(), PHPMailer used directly, curl/fsockopen, exec, a second
- * DB connection (new wpdb, mysqli_connect, HyperDB/LudicrousDB), and object
- * cache drop-ins whose wp_cache_* functions do not go through
- * $GLOBALS['wp_object_cache']. Good enough for diagnosis by a supervised agent;
- * upgrade (per-site SELECT-only DB user, disable_functions sandbox) before
- * handing read-only access to anything unsupervised.
+ * PHP's own I/O (files, network stream wrappers, curl) and a pre-run check of
+ * the snippet's source: read-only-io.php. With $until_request_end (the REST
+ * route) the locks stay on after the rollback until the request ends.
+ *
+ * shortcut: still not covered — object cache drop-ins whose wp_cache_*
+ * functions do not go through $GLOBALS['wp_object_cache'], a plugin's own
+ * Redis/Memcached client, and whatever read-only-io.php lists. Good enough for
+ * diagnosis by an agent we watch; upgrade (per-site SELECT-only DB user,
+ * disable_functions sandbox) before handing read-only access to anything unsupervised.
  */
 
 if (!function_exists('ajax_snippets_readonly_run')) {
@@ -35,7 +37,7 @@ if (!function_exists('ajax_snippets_readonly_run')) {
      * @throws \RuntimeException when the database cannot roll back
      * @throws \Throwable from $fn
      */
-    function ajax_snippets_readonly_run(callable $fn)
+    function ajax_snippets_readonly_run(callable $fn, $until_request_end = false)
     {
         global $wpdb;
 
@@ -51,6 +53,8 @@ if (!function_exists('ajax_snippets_readonly_run')) {
         if ($wpdb->query('START TRANSACTION') === false) {
             throw new \RuntimeException('Read-only refused: START TRANSACTION failed: ' . $wpdb->last_error);
         }
+        // A write on any other connection (reconnect after close(), timeout, new wpdb) would not be rolled back.
+        $GLOBALS['ajax_snippets_readonly_dbh'] = ajax_snippets_readonly_dbh_id();
 
         $cache = $GLOBALS['wp_object_cache'] ?? null;
         $fs    = $GLOBALS['wp_filesystem'] ?? null;
@@ -67,19 +71,63 @@ if (!function_exists('ajax_snippets_readonly_run')) {
         foreach ($hooks as [$hook, $cb, $args]) {
             add_filter($hook, $cb, PHP_INT_MAX, $args);
         }
+        ajax_snippets_readonly_io_lock();
 
         try {
             return $fn();
         } finally {
             remove_filter('query', 'ajax_snippets_readonly_filter_query', PHP_INT_MAX);
             $wpdb->query('ROLLBACK');
-            foreach ($hooks as [$hook, $cb]) {
-                remove_filter($hook, $cb, PHP_INT_MAX);
-            }
             $GLOBALS['wp_object_cache'] = $cache;
-            $GLOBALS['wp_filesystem']   = $fs;
-            unset($GLOBALS['ajax_snippets_readonly_nontx']);
+            unset($GLOBALS['ajax_snippets_readonly_nontx'], $GLOBALS['ajax_snippets_readonly_dbh']);
+            if ($until_request_end) {
+                // What the run queued for later (deferred emails, shutdown hooks, a
+                // product sync) runs after the rollback, so the doors stay shut and
+                // the database takes only the plugin's own audit row and its cron event.
+                add_filter('query', 'ajax_snippets_readonly_after_query', PHP_INT_MAX, 1);
+            } else {
+                foreach ($hooks as [$hook, $cb]) {
+                    remove_filter($hook, $cb, PHP_INT_MAX);
+                }
+                $GLOBALS['wp_filesystem'] = $fs;
+                ajax_snippets_readonly_io_unlock();
+            }
         }
+    }
+
+    /** The connection the next query will use (wpdb::__get exposes the protected dbh). */
+    function ajax_snippets_readonly_dbh_id()
+    {
+        global $wpdb;
+        $dbh = $wpdb->dbh;
+        return is_object($dbh) ? spl_object_hash($dbh) : null;
+    }
+
+    /**
+     * After a run that keeps the locks until the request ends: reads pass, the
+     * plugin's audit insert and the cron option write pass, every other write is
+     * dropped silently (wpdb::query returns false for an empty query). Silently,
+     * because an exception in a shutdown hook would print into the JSON response.
+     */
+    function ajax_snippets_readonly_after_query($query)
+    {
+        $q = ltrim(preg_replace('~^(\s|/\*.*?\*/|\()+~s', '', (string) $query));
+        if (preg_match('~^(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN)\b~i', $q) && !preg_match('~\bINTO\s+(OUT|DUMP)FILE\b~i', $q)) {
+            return $query;
+        }
+        if (preg_match('~^SET\b~i', $q) && !preg_match('~\b(GLOBAL|PERSIST|PERSIST_ONLY|PASSWORD)\b|@@global~i', $q)) {
+            return $query;
+        }
+        global $wpdb;
+        $audit = function_exists('ajax_snippets_mcp_audit_table') ? ajax_snippets_mcp_audit_table() : null;
+        if ($audit && preg_match('~^INSERT\s+INTO\s+`?' . preg_quote($audit, '~') . '`?\s~i', $q)) {
+            return $query;
+        }
+        // wp_schedule_single_event() for the audit push: update_option('cron') as $wpdb->update builds it.
+        if (preg_match('~^UPDATE\s+`?' . preg_quote($wpdb->options, '~') . '`?\s+SET\s.*\sWHERE\s+`option_name`\s*=\s*\'cron\'\s*$~is', $q)) {
+            return $query;
+        }
+        return '';
     }
 
     /**
@@ -100,6 +148,11 @@ if (!function_exists('ajax_snippets_readonly_run')) {
         }
         // Anything but a plain read may write; on a table that ignores ROLLBACK that write would stay.
         if (!preg_match('~^(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN|SET)\b~i', $q)) {
+            // ... and so would one on a connection other than the transaction's.
+            // shortcut: HyperDB/LudicrousDB switch connections per query, so writes there may be refused; reads still work.
+            if (ajax_snippets_readonly_dbh_id() !== ($GLOBALS['ajax_snippets_readonly_dbh'] ?? false)) {
+                throw new \RuntimeException('Read-only: statement refused: the database connection changed during the run: ' . substr($q, 0, 120));
+            }
             foreach ($GLOBALS['ajax_snippets_readonly_nontx'] ?? [] as $table) {
                 if (preg_match('~(?<![A-Za-z0-9_$])' . preg_quote($table, '~') . '(?![A-Za-z0-9_$])~i', $q)) {
                     throw new \RuntimeException(

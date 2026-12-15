@@ -19,6 +19,7 @@ $plugin = dirname(__DIR__);
 require_once $plugin . '/includes/ajax-handlers.php';
 require_once $plugin . '/includes/mcp/snippet-core.php';
 require_once $plugin . '/includes/mcp/read-only.php';
+require_once $plugin . '/includes/mcp/read-only-io.php';
 
 $failures = 0;
 function check($name, $ok)
@@ -31,6 +32,7 @@ function check($name, $ok)
 }
 function ro($code)
 {
+    ajax_snippets_readonly_check_code("<?php\n" . $code);
     return ajax_snippets_readonly_run(function () use ($code) {
         return ajax_snippets_core_execute("<?php\n" . $code);
     })['return'];
@@ -143,7 +145,112 @@ check('similar name is not matched', ro("global \$wpdb; return \$wpdb->query(\"U
 $wpdb->query('DROP TABLE ajax_snippets_ro_myisam');
 $wpdb->query('DROP TABLE ajax_snippets_ro_mem');
 
+// PHP's own file I/O, from the snippet or from code it calls.
+$dir   = WP_CONTENT_DIR . '/ajax-snippets-ro-dir';
+$keep  = WP_CONTENT_DIR . '/ajax-snippets-ro-keep.txt';
+file_put_contents($keep, 'original');
+$f = var_export($file, true);
+$k = var_export($keep, true);
+$d = var_export($dir, true);
+$res = ro("return [
+    @file_put_contents($f, 'x'), @fopen($k, 'a'), @fopen($k, 'r+'), @unlink($k), @rename($k, $f),
+    @mkdir($d), @touch($k), @chmod($k, 0777), @copy($k, $f), @file_put_contents('php://filter/resource=' . $k, 'y'),
+];");
+check('file writes refused', $res === array_fill(0, 10, false));
+check('files untouched', !file_exists($file) && !is_dir($dir) && file_get_contents($keep) === 'original');
+$res = ro("return [file_get_contents($k), file_exists($k), file_exists($f), is_dir(WP_CONTENT_DIR), count(scandir(WP_CONTENT_DIR)) > 2, filesize($k)];");
+check('file reads work', $res === ['original', true, false, true, true, 8]);
+$res = ro("require_once ABSPATH . 'wp-admin/includes/plugin.php'; require_once ABSPATH . 'wp-admin/includes/class-wp-debug-data.php'; return [is_array(get_plugins()), class_exists('WP_Debug_Data')];");
+check('include works inside the run', $res === [true, true]);
+check('writes work again after the run', file_put_contents($file, 'x') === 1 && unlink($file));
+
+// Network outside the WP HTTP API: stream wrappers and curl in a plugin's own code.
+function ajax_snippets_ro_sdk_probe()
+{
+    $c = curl_init('http://example.com/');
+    curl_setopt_array($c, [CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 5]);
+    curl_exec($c);
+    return curl_error($c);
+}
+check('https:// stream refused', ro("return @file_get_contents('https://example.com/');") === false);
+$err = ro('return ajax_snippets_ro_sdk_probe();');
+check('curl goes to the dead proxy: ' . $err, strpos($err, '127.0.0.1') !== false);
+check('curl env restored after the run', strpos((string) ajax_snippets_ro_sdk_probe(), '127.0.0.1') === false);
+
+// A write on a connection the transaction does not cover is refused.
+$threw = false;
+try {
+    ro("global \$wpdb; \$wpdb->db_connect(); update_option('ajax_snippets_ro_probe', 'reconnect');");
+} catch (\RuntimeException $e) {
+    $threw = strpos($e->getMessage(), 'connection changed') !== false;
+}
+check('write after reconnect refused', $threw && db_option('ajax_snippets_ro_probe') !== 'reconnect');
+
+// The source check: refused before anything runs, and everyday reads pass.
+foreach ([
+    "exec('id');", "\\exec('id');", "return shell_exec('id');", '`id`;', "eval('return 1;');",
+    "\$f = 'exec'; \$f('id');", "array_map('system', ['id']);", "call_user_func('exec', 'id');",
+    "(new ReflectionFunction('exec'))->invoke('id');", "new PDO('mysql:');", "\$x = new wpdb('u', 'p', 'd', 'h');",
+    "global \$wpdb; \$wpdb->dbh->query('COMMIT');", "global \$wpdb; \$p = 'x'; return \$wpdb->\$p;",
+    "global \$wpdb; return ((array) \$wpdb)[\"\\0*\\0dbh\"];", "remove_all_filters('query');",
+    "global \$wp_filter; unset(\$wp_filter['query']);", "stream_wrapper_restore('file');", "mail('a@b.c', 's', 'b');",
+    "\$c = curl_init();", "fsockopen('localhost', 25);", "use function exec as e; e('id');", "class_alias('PDO', 'P');",
+    "tempnam('/tmp', 'x');", "register_shutdown_function(function () {});", "\$o = 'ReflectionFunction'; new \$o('exec');",
+    "('ex' . 'ec')('id');", "ini_set('allow_url_include', '1');", "putenv('http_proxy=');",
+] as $snippet) {
+    $why = '';
+    try {
+        ajax_snippets_readonly_check_code("<?php\n" . $snippet);
+    } catch (\RuntimeException $e) {
+        $why = $e->getMessage();
+    }
+    check('source refused: ' . $snippet, strpos($why, 'refused before running') !== false);
+}
+foreach ([
+    "global \$wpdb; return \$wpdb->get_var(\"SELECT COUNT(*) FROM {\$wpdb->posts}\");",
+    "return get_post_meta(1, 'link', true);", "return [class_exists('Redis'), extension_loaded('curl')];",
+    "require_once ABSPATH . 'wp-admin/includes/plugin.php'; return count(get_plugins());",
+    "return array_map(function (\$p) { return \$p->ID; }, get_posts());",
+    "\$o = function_exists('wc_get_order') ? wc_get_order(1) : null; return \$o ? \$o->get_status() : null;",
+    "return wp_list_pluck(get_users(['role' => 'administrator']), 'user_login');",
+    "\$fh = fopen(ABSPATH . 'wp-load.php', 'r'); \$l = fgets(\$fh); fclose(\$fh); return \$l;",
+] as $snippet) {
+    $why = '';
+    try {
+        ajax_snippets_readonly_check_code("<?php\n" . $snippet);
+    } catch (\RuntimeException $e) {
+        $why = $e->getMessage();
+    }
+    check('source allowed: ' . $snippet . ($why ? " ($why)" : ''), $why === '');
+}
+
+// The REST route keeps the locks until the request ends; only the audit row and its cron event get through.
+wp_clear_scheduled_hook('ajax_snippets_mcp_audit_flush');
+$audit_before = (int) $wpdb->get_var('SELECT COUNT(*) FROM ' . ajax_snippets_mcp_audit_table());
+ajax_snippets_readonly_run(function () { return 1; }, true);
+update_option('ajax_snippets_ro_sealed', 'written');
+$id = wp_insert_post(['post_title' => 'after the run', 'post_status' => 'publish']);
+ajax_snippets_mcp_audit_record(['caller_kind' => 'admin', 'action' => 'execute_read_only', 'code' => 'ro check', 'status' => 'ok']);
+$sealed = [
+    db_option('ajax_snippets_ro_sealed'),
+    posts_count() === $posts,
+    wp_mail('nobody@example.com', 'after', 'body'),
+    @file_put_contents($file, 'x'),
+    (int) $wpdb->get_var('SELECT COUNT(*) FROM ' . ajax_snippets_mcp_audit_table()) - $audit_before,
+    strpos((string) db_option('cron'), 'ajax_snippets_mcp_audit_flush') !== false,
+];
+remove_filter('query', 'ajax_snippets_readonly_after_query', PHP_INT_MAX);
+foreach (['pre_wp_mail' => 'ajax_snippets_readonly_refuse_mail', 'pre_http_request' => 'ajax_snippets_readonly_refuse_http',
+    'filesystem_method' => 'ajax_snippets_readonly_fs_method', 'filesystem_method_file' => 'ajax_snippets_readonly_fs_file'] as $hook => $cb) {
+    remove_filter($hook, $cb, PHP_INT_MAX);
+}
+ajax_snippets_readonly_io_unlock();
+check('after the run: writes dropped, mail and files refused, audit row and cron kept', $sealed === [null, true, false, false, 1, true]);
+$wpdb->query("DELETE FROM " . ajax_snippets_mcp_audit_table() . " WHERE code = 'ro check'");
+@unlink($keep);
+
 delete_option('ajax_snippets_ro_probe');
 delete_option('ajax_snippets_ro_new');
+delete_option('ajax_snippets_ro_sealed');
 echo $failures ? "\n$failures failed\n" : "\nall passed\n";
 exit($failures ? 1 : 0);

@@ -307,9 +307,13 @@ function ajax_snippets_mcp_rest_execute(WP_REST_Request $request, $read_only = f
     }
     $action = $read_only ? 'execute_read_only' : 'execute';
     return ajax_snippets_mcp_with_runner($request, $action, $code, function () use ($code, $read_only) {
-        $result = $read_only
-            ? ajax_snippets_readonly_run(function () use ($code) { return ajax_snippets_core_execute($code); })
-            : ajax_snippets_core_execute($code);
+        if ($read_only) {
+            ajax_snippets_readonly_check_code($code);
+            // true: the locks stay on until this request ends (shutdown hooks, deferred emails).
+            $result = ajax_snippets_readonly_run(function () use ($code) { return ajax_snippets_core_execute($code); }, true);
+        } else {
+            $result = ajax_snippets_core_execute($code);
+        }
         return [
             'ok'        => true,
             'output'    => $result['output'],

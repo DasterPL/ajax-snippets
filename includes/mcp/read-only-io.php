@@ -20,14 +20,9 @@ defined('ABSPATH') || exit;
  *     putenv(), still reaches the network through curl.
  *
  * Before the run, on the snippet's own source (ajax_snippets_readonly_check_code):
- * what the runtime cannot stop — processes, sockets, mail(), curl, other DB
- * connections and their raw handle, tempnam/tmpfile/symlink, stream wrapper
- * and ini changes, removing hooks — plus every way of calling a function whose
- * name is not written out (variable calls, call_user_func, Reflection,
- * dynamic member names, eval, backticks).
- * shortcut: a denylist, not a sandbox. A callback-taking builtin given a name
- * assembled at runtime (array_map('ex' . 'ec', ...)) gets past it; the runtime
- * locks above still hold for files, the database, WP mail/HTTP and curl.
+ * an allow-list of what may be called at all, because library code reaches
+ * what these locks cannot (Imagick writing files, PHPMailer starting a process,
+ * a destructor running after the rollback).
  */
 
 if (!class_exists('Ajax_Snippets_ReadOnly_File_Stream')) {
@@ -182,35 +177,117 @@ if (!function_exists('ajax_snippets_readonly_io_lock')) {
     }
 
     /**
-     * Refuse snippet source that reaches what the runtime locks cannot.
+     * Allow-list of what a read-only snippet may do, checked on its source
+     * before it runs. The runtime locks cannot see into library code (Imagick
+     * writing a file, PHPMailer's popen, a destructor running after the
+     * rollback), so the snippet may only reach code that reads:
+     *   - PHP builtins from the list below (strings, arrays, math, dates, JSON,
+     *     PCRE, reading files and directories);
+     *   - WordPress, WooCommerce and plugin functions whose name reads (get_*,
+     *     wp_get_*, wc_get_*, is_*, has_*, ...) or that are named below, minus
+     *     known writers;
+     *   - methods that read (get*, is*, has*, ..., $wpdb->prepare/esc_like,
+     *     DateTime::format);
+     *   - new: query, date, Reflection and directory-iterator classes, WC_Coupon,
+     *     WC_Customer, WC_Order, WC_Product;
+     *   - global: $wpdb and a few read-only globals, never assigned to;
+     *   - require: ABSPATH . 'wp-admin/includes/<file>.php' only.
+     * Callbacks must be a closure or a quoted name that passes the same check.
+     * Refused: class, function, enum and namespace declarations (so no
+     * destructors), assignments to object properties, exit, eval, backticks,
+     * goto, declare, $GLOBALS, variable variables and every call through a name
+     * computed at runtime.
+     * shortcut: a userland function or method is trusted on its reading name; one
+     * that writes files or runs a process behind a get_* name would get through.
+     * Upgrade: allow userland code by the file that declares it.
      *
      * @throws \RuntimeException naming the first refused construct and its line
      */
     function ajax_snippets_readonly_check_code($code)
     {
-        $deny_fn = '~^(exec|shell_exec|system|passthru|popen|proc_\w+|pcntl_\w+|posix_\w+'
-            . '|mail|mb_send_mail|imap_\w+|error_log|syslog'
-            . '|curl_\w+|fsockopen|pfsockopen|stream_socket_\w+|socket_\w+|ftp_\w+|ssh2_\w+'
-            . '|mysqli_\w+|mysql_\w+|pg_\w+|sqlite_\w+|oci\w+|odbc_\w+|sqlsrv_\w+|dba_\w+'
-            . '|apcu_\w+|opcache_\w+|shmop_\w+|sem_\w+|shm_\w+|msg_\w+|session_\w+'
-            . '|tempnam|tmpfile|symlink|link|lchown|lchgrp|move_uploaded_file'
-            . '|stream_wrapper_\w+|ini_set|ini_alter|ini_restore|set_include_path|putenv|dl|apache_setenv'
-            . '|register_shutdown_function|register_tick_function'
-            . '|call_user_func|call_user_func_array|forward_static_call|forward_static_call_array|create_function|assert'
-            . '|remove_filter|remove_action|remove_all_filters|remove_all_actions|class_alias)$~i';
-        $deny_class = '~^(wpdb|PDO|mysqli|SQLite3|ZipArchive|Phar|PharData|SoapClient|Redis|RedisCluster|Memcache|Memcached'
-            . '|Imagick|Gmagick|Closure|Reflection\w*)$~i';
-        $hint = ' Read-only snippets may only read: use WordPress and WooCommerce functions with names written out,'
-            . ' $wpdb->get_results/get_var/get_col/get_row and file reads.';
+        static $builtin = null;
+        if ($builtin === null) {
+            $builtin = array_flip(preg_split('~\s+~', trim('
+                abs array_chunk array_column array_combine array_count_values array_diff array_diff_assoc
+                array_diff_key array_fill array_fill_keys array_filter array_flip array_intersect
+                array_intersect_assoc array_intersect_key array_is_list array_key_exists array_key_first
+                array_key_last array_keys array_map array_merge array_merge_recursive array_pad array_pop
+                array_product array_push array_rand array_reduce array_replace array_reverse array_search
+                array_shift array_slice array_splice array_sum array_unique array_unshift array_values
+                array_walk arsort asort base64_decode base64_encode basename bin2hex boolval ceil checkdate
+                class_exists clearstatcache compact count crc32 ctype_alnum ctype_alpha ctype_digit
+                ctype_lower ctype_space ctype_upper current date date_create date_default_timezone_get
+                dechex defined dirname disk_free_space disk_total_space end explode extension_loaded fclose
+                feof fgets file file_exists file_get_contents fileatime filectime filemtime fileowner
+                fileperms filesize filetype floatval floor fopen fread fseek fstat ftell function_exists
+                get_class get_class_methods get_included_files get_loaded_extensions get_object_vars
+                get_parent_class getenv gettype glob gmdate gmmktime hash hash_algos hash_file hexdec hrtime
+                html_entity_decode htmlentities htmlspecialchars http_build_query iconv implode in_array
+                ini_get interface_exists intdiv intval is_array is_bool is_callable is_dir is_file is_float
+                is_int is_integer is_link is_null is_numeric is_object is_readable is_scalar is_string
+                is_writable iterator_count iterator_to_array json_decode json_encode json_last_error
+                json_last_error_msg key krsort ksort lcfirst levenshtein ltrim max mb_convert_case
+                mb_strlen mb_strpos mb_strtolower mb_strtoupper mb_substr md5 md5_file
+                memory_get_peak_usage memory_get_usage method_exists microtime min mktime natcasesort
+                natsort next nl2br number_format opcache_get_configuration opcache_get_status parse_url
+                pathinfo php_sapi_name php_uname phpversion pow preg_grep preg_last_error preg_match
+                preg_match_all preg_quote preg_replace preg_replace_callback preg_split prev
+                property_exists random_int range rawurldecode rawurlencode realpath reset round rsort rtrim
+                scandir serialize sha1 sha1_file similar_text simplexml_load_file simplexml_load_string
+                sort sprintf sqrt stat str_contains str_ends_with str_pad str_repeat str_replace str_split
+                str_starts_with str_word_count strcasecmp strcmp strip_tags stripos stripslashes strlen
+                strncasecmp strncmp strpos strrchr strrev strrpos strstr strtolower strtotime strtoupper
+                strval substr substr_count sys_getloadavg time timezone_identifiers_list trim uasort
+                ucfirst ucwords uksort uniqid urldecode urlencode usort version_compare vsprintf wordwrap
+            ')));
+        }
+        $userland_named = array_flip(preg_split('~\s+~', trim('
+            wc wp_date current_time wp_timezone wp_timezone_string wp_strip_all_tags wp_json_encode
+            wp_list_pluck site_url home_url admin_url content_url plugins_url includes_url trailingslashit
+            untrailingslashit wp_upload_dir esc_html esc_attr esc_url sanitize_text_field sanitize_key
+            absint wp_parse_url wp_basename wp_trim_words strip_shortcodes user_can current_user_can
+            _get_cron_array wp_next_scheduled wp_cache_get count_users wp_load_alloptions
+            wp_sitemaps_get_server wc_price wc_format_decimal wc_attribute_taxonomy_name_by_id
+            number_format_i18n size_format human_time_diff mysql2date date_i18n wp_unslash
+        ')));
+        // Reading names that still reach a writer.
+        // wc_get_container()->get() hands out any WooCommerce service object.
+        $userland_denied = ['wp_get_image_editor' => 1, 'wc_get_container' => 1];
+        $userland_prefix = '~^(get_|wp_get_|wc_get_|wcs_get_|pll_get_|acf_get_|is_|wp_is_|wc_is_|has_|wp_count_|count_|wp_using_)~i';
+        // Case-sensitive on purpose: getFoo/get_foo/isFoo pass, issue_refund and GET_X do not.
+        $method_ok = '~^((get|is|has|can|needs)(_|[A-Z])\w*|get|count|exists|esc_like|prepare|format|date|xpath|have_posts'
+            . '|payment_gateways|createFromFormat|offsetGet|offsetExists|current|key|valid)$~';
+        $new_ok = array_flip(array_map('strtolower', [
+            'WP_Query', 'WP_User_Query', 'WP_Term_Query', 'WP_Comment_Query', 'WC_Order_Query', 'WC_Product_Query',
+            'WC_Coupon', 'WC_Customer', 'WC_Order', 'WC_Product', 'stdClass',
+            'DateTime', 'DateTimeImmutable', 'DateTimeZone', 'DateInterval', 'DatePeriod',
+            'ReflectionClass', 'ReflectionFunction', 'ReflectionMethod', 'ReflectionObject',
+            'RecursiveDirectoryIterator', 'RecursiveIteratorIterator', 'DirectoryIterator', 'FilesystemIterator',
+        ]));
+        $global_ok = ['$wpdb' => 1, '$wp_roles' => 1, '$wp_version' => 1, '$wp_db_version' => 1, '$wp_query' => 1,
+            '$post' => 1, '$table_prefix' => 1];
+        $hint = ' Read-only snippets may call PHP builtins for strings, arrays, dates, JSON and file reads, WordPress and'
+            . ' plugin functions that read (get_*, wc_get_*, is_*, has_*, ...), getters (->get_*), $wpdb->get_results/'
+            . 'get_var/get_col/get_row/prepare, new WP_Query/DateTime/Reflection*, global $wpdb. No classes, named functions,'
+            . ' property assignments or names computed at runtime.';
 
         $names = [T_STRING];
-        if (defined('T_NAME_FULLY_QUALIFIED')) {
-            $names[] = T_NAME_FULLY_QUALIFIED;
+        foreach (['T_NAME_FULLY_QUALIFIED', 'T_NAME_QUALIFIED', 'T_NAME_RELATIVE'] as $c) {
+            if (defined($c)) {
+                $names[] = constant($c);
+            }
         }
         $member_ops = [T_OBJECT_OPERATOR, T_DOUBLE_COLON];
         if (defined('T_NULLSAFE_OBJECT_OPERATOR')) {
             $member_ops[] = T_NULLSAFE_OBJECT_OPERATOR;
         }
+        $fn_kinds = defined('T_FN') ? [T_FUNCTION, T_FN] : [T_FUNCTION];
+        $declarations = [T_CLASS, T_TRAIT, T_INTERFACE, T_NAMESPACE];
+        if (defined('T_ENUM')) {
+            $declarations[] = T_ENUM;
+        }
+        $assign_ops = ['=', T_PLUS_EQUAL, T_MINUS_EQUAL, T_MUL_EQUAL, T_DIV_EQUAL, T_CONCAT_EQUAL, T_MOD_EQUAL,
+            T_AND_EQUAL, T_OR_EQUAL, T_XOR_EQUAL, T_SL_EQUAL, T_SR_EQUAL, T_POW_EQUAL, T_COALESCE_EQUAL, T_INC, T_DEC];
 
         $toks = [];
         foreach (token_get_all((string) $code) as $t) {
@@ -219,6 +296,7 @@ if (!function_exists('ajax_snippets_readonly_io_lock')) {
             }
             $toks[] = $t;
         }
+        $n = count($toks);
         $line = 1;
         $refuse = function ($what) use (&$line, $hint) {
             throw new \RuntimeException('Read-only: snippet refused before running: ' . $what . ' (line ' . $line . ').' . $hint);
@@ -226,61 +304,209 @@ if (!function_exists('ajax_snippets_readonly_io_lock')) {
         $text = function ($t) { return is_array($t) ? $t[1] : $t; };
         $kind = function ($t) { return is_array($t) ? $t[0] : $t; };
 
-        $n = count($toks);
+        // Whether a function name may be called (or passed as a callback).
+        $fn_allowed = function ($name) use ($builtin, $userland_named, $userland_denied, $userland_prefix) {
+            $lc = strtolower(ltrim($name, '\\'));
+            if (!function_exists($lc)) {
+                return false;
+            }
+            if ((new \ReflectionFunction($lc))->isInternal()) {
+                return isset($builtin[$lc]);
+            }
+            return !isset($userland_denied[$lc]) && (isset($userland_named[$lc]) || preg_match($userland_prefix, $lc));
+        };
+        // Arguments of the call whose '(' is at $start: [label|null|'...', tokens] each.
+        $split_args = function ($start) use (&$toks, $n, $kind) {
+            $args  = [];
+            $cur   = [];
+            $depth = 0;
+            for ($j = $start + 1; $j < $n; $j++) {
+                $k = $kind($toks[$j]);
+                if ($depth === 0 && ($k === ',' || $k === ')')) {
+                    if ($cur) {
+                        $args[] = $cur;
+                    }
+                    $cur = [];
+                    if ($k === ')') {
+                        break;
+                    }
+                    continue;
+                }
+                if (in_array($k, ['(', '[', '{', T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES], true)) {
+                    $depth++;
+                } elseif (in_array($k, [')', ']', '}'], true)) {
+                    $depth--;
+                }
+                $cur[] = $toks[$j];
+            }
+            $out = [];
+            foreach ($args as $a) {
+                $label = null;
+                if (count($a) > 1 && $kind($a[0]) === T_STRING && $a[1] === ':') {
+                    $label = $a[0][1];
+                    $a     = array_slice($a, 2);
+                } elseif ($kind($a[0]) === T_ELLIPSIS) {
+                    $label = '...';
+                }
+                $out[] = [$label, $a];
+            }
+            return $out;
+        };
+        // A callback written out: a closure, null, or one quoted name that may itself be called.
+        $literal_callable = function ($a) use ($kind, $fn_kinds, $fn_allowed) {
+            $k0 = $kind($a[0]);
+            if (in_array($k0, $fn_kinds, true) || ($k0 === T_STATIC && isset($a[1]) && in_array($kind($a[1]), $fn_kinds, true))) {
+                return true;
+            }
+            if (count($a) !== 1) {
+                return false;
+            }
+            if ($k0 === T_STRING && strtolower($a[0][1]) === 'null') {
+                return true;
+            }
+            return $k0 === T_CONSTANT_ENCAPSED_STRING && $fn_allowed(substr($a[0][1], 1, -1));
+        };
+        // Builtins by position: PHP 7 reflection has no types there and names vary (usort's $cmp_function).
+        $builtin_callback = ['array_map' => 0, 'array_filter' => 1, 'array_walk' => 1, 'array_reduce' => 1,
+            'usort' => 1, 'uasort' => 1, 'uksort' => 1, 'preg_replace_callback' => 1];
+        $callback_param = function (\ReflectionParameter $p) use ($builtin_callback) {
+            $fn = strtolower($p->getDeclaringFunction()->getName());
+            if (isset($builtin_callback[$fn]) && $p->getPosition() === $builtin_callback[$fn]) {
+                return true;
+            }
+            $type = $p->getType();
+            // shortcut: userland callback parameters are found by type or name only.
+            return ($type && stripos((string) $type, 'callable') !== false)
+                || preg_match('~callback|callable~i', $p->getName());
+        };
+
+        $globals = [];
         for ($i = 0; $i < $n; $i++) {
-            $t = $toks[$i];
-            $k = $kind($t);
+            $t    = $toks[$i];
+            $k    = $kind($t);
             $line = is_array($t) ? $t[2] : $line;
             $prev = $i > 0 ? $kind($toks[$i - 1]) : null;
             $next = $i + 1 < $n ? $kind($toks[$i + 1]) : null;
 
-            if ($k === T_EVAL || $k === '`') {
-                $refuse($k === '`' ? 'backticks' : 'eval');
+            if ($k === T_EVAL || $k === '`' || $k === T_EXIT || $k === T_GOTO || $k === T_DECLARE || $k === T_HALT_COMPILER) {
+                $refuse(is_string($k) ? 'backticks' : token_name($k));
             }
-            if (in_array($k, $names, true)) {
-                $name = ltrim($text($t), '\\');
-                $is_member = in_array($prev, $member_ops, true);
-                if ($next === '(' && !$is_member && $prev !== T_FUNCTION && $prev !== T_NEW && preg_match($deny_fn, $name)) {
-                    $refuse('call to ' . $name . '()');
-                }
-                if ($next === T_AS && (preg_match($deny_fn, $name) || preg_match($deny_class, $name))) {
-                    $refuse('alias of ' . $name);
-                }
-                if (($prev === T_NEW || $prev === T_EXTENDS || $next === T_DOUBLE_COLON) && !$is_member && preg_match($deny_class, $name)) {
-                    $refuse('class ' . $name);
-                }
-                if ($is_member && strtolower($name) === 'dbh') {
-                    $refuse('the raw database handle ->dbh');
+            if (in_array($k, $declarations, true) && $prev !== T_DOUBLE_COLON) {
+                $refuse('declaring a ' . strtolower(substr(token_name($k), 2)));
+            }
+            if ($k === T_FUNCTION && ($next === T_STRING || ($next === '&' && $i + 2 < $n && $kind($toks[$i + 2]) === T_STRING))) {
+                $refuse('declaring a named function (use a closure)');
+            }
+            if (in_array($k, [T_INCLUDE, T_INCLUDE_ONCE, T_REQUIRE, T_REQUIRE_ONCE], true)) {
+                // Only ABSPATH . 'wp-admin/includes/<file>.php', the way get_plugins() needs it.
+                $a = $i + 1 < $n && $kind($toks[$i + 1]) === '(' ? $i + 2 : $i + 1;
+                $ok = $a + 2 < $n && $kind($toks[$a]) === T_STRING && $toks[$a][1] === 'ABSPATH' && $toks[$a + 1] === '.'
+                    && $kind($toks[$a + 2]) === T_CONSTANT_ENCAPSED_STRING
+                    && preg_match('~^[\'"]wp-admin/includes/[a-z0-9-]+\.php[\'"]$~', $toks[$a + 2][1]);
+                if (!$ok) {
+                    $refuse('include/require of anything but ABSPATH . \'wp-admin/includes/<file>.php\'');
                 }
             }
-            if ($k === T_NEW && in_array($next, [T_VARIABLE, '('], true)) {
-                $refuse('new with a class name computed at runtime');
+            if ($k === T_GLOBAL) {
+                for ($j = $i + 1; $j < $n && $toks[$j] !== ';'; $j++) {
+                    if ($kind($toks[$j]) === T_VARIABLE) {
+                        if (!isset($global_ok[$toks[$j][1]])) {
+                            $refuse('global ' . $toks[$j][1]);
+                        }
+                        $globals[$toks[$j][1]] = 1;
+                    } elseif ($toks[$j] !== ',') {
+                        $refuse('global with a computed name');
+                    }
+                }
+            }
+            if ($k === T_VARIABLE && $t[1] === '$GLOBALS') {
+                $refuse('$GLOBALS');
+            }
+            if ($k === '$' || $k === T_DOLLAR_OPEN_CURLY_BRACES) {
+                $refuse('variable variable ($$x / ${...})');
+            }
+            if ($k === T_NEW) {
+                if (!in_array($next, $names, true)) {
+                    $refuse($next === T_CLASS ? 'declaring an anonymous class' : 'new with a class name computed at runtime');
+                }
+                $class = strtolower(ltrim($toks[$i + 1][1], '\\'));
+                if (!isset($new_ok[$class])) {
+                    $refuse('new ' . $toks[$i + 1][1]);
+                }
             }
             if ($k === T_VARIABLE && ($next === '(' || $next === T_DOUBLE_COLON)) {
-                $refuse('call through a variable (' . $text($t) . ')');
+                $refuse('call through a variable (' . $t[1] . ')');
             }
             if (in_array($k, [')', ']', '}'], true) && $next === '(') {
                 $refuse('call of a computed callable');
             }
-            if (in_array($k, $member_ops, true) && in_array($next, [T_VARIABLE, '{', '$'], true)) {
+            if (in_array($k, $member_ops, true) && !in_array($next, [T_STRING, T_CLASS, T_VARIABLE], true)) {
                 $refuse('member name computed at runtime');
             }
-            if ($k === T_VARIABLE && strtolower($text($t)) === '$wp_filter') {
-                $refuse('$wp_filter');
+            if (in_array($k, $member_ops, true) && $next === T_VARIABLE && ($k !== T_DOUBLE_COLON || ($i + 2 < $n && $kind($toks[$i + 2]) === '('))) {
+                $refuse('member name computed at runtime');
             }
-            if ($k === T_CONSTANT_ENCAPSED_STRING || $k === T_ENCAPSED_AND_WHITESPACE) {
-                $s = $text($t);
-                if ($k === T_CONSTANT_ENCAPSED_STRING) {
-                    $s = substr($s, 1, -1);
+
+            // Calls by name.
+            if (in_array($k, $names, true) && $next === '(' && !in_array($prev, $fn_kinds, true) && $prev !== T_NEW) {
+                $name = ltrim($t[1], '\\');
+                if (in_array($prev, $member_ops, true)) {
+                    if (!preg_match($method_ok, $name)) {
+                        $refuse('method ' . $name . '() (only getters: get*, is*, has*, ...)');
+                    }
+                    continue;
                 }
-                $s = ltrim(trim($s), '\\');
-                // 'link' and 'dl' are everyday words (meta keys); class names as strings are only dangerous
-                // through new $x / call_user_func / Reflection, which are refused above.
-                if (preg_match($deny_fn, $s) && !in_array(strtolower($s), ['link', 'dl'], true)) {
-                    $refuse('the name ' . $s . ' as a string (callbacks by name)');
+                if (!$fn_allowed($name)) {
+                    $refuse('call to ' . $name . '()');
                 }
-                if (preg_match('~dbh\b|wp_filter~i', $s)) {
-                    $refuse('a string naming dbh or wp_filter');
+                $params = (new \ReflectionFunction(strtolower($name)))->getParameters();
+                foreach ($split_args($i + 1) as $pos => [$label, $arg]) {
+                    if ($label === '...') {
+                        if (count($arg) > 1 && array_filter($params, $callback_param)) {
+                            $refuse('argument unpacking into ' . $name . '(), which takes a callback');
+                        }
+                        continue;
+                    }
+                    foreach ($params as $p) {
+                        $match = $label !== null
+                            ? strcasecmp($p->getName(), $label) === 0
+                            : ($p->getPosition() === $pos || ($p->isVariadic() && $pos >= $p->getPosition()));
+                        if ($match) {
+                            if ($callback_param($p) && !$literal_callable($arg)) {
+                                $refuse('callback of ' . $name . '() not written out, or not allowed (use a closure)');
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Writes to object properties and to the globals the snippet pulled in.
+            if (in_array($k, $assign_ops, true)) {
+                if ($prev === T_VARIABLE && isset($globals[$toks[$i - 1][1]])) {
+                    $refuse('assignment to global ' . $toks[$i - 1][1]);
+                }
+                // shortcut: [$o->a] = ... and by-reference arguments (sort($o->a)) are not seen.
+                $steps = ($k === T_INC || $k === T_DEC) ? [-1, 1] : [-1];
+                foreach ($steps as $dir) {
+                    $depth = 0;
+                    for ($j = $i + $dir; $j >= 0 && $j < $n; $j += $dir) {
+                        $kj = $kind($toks[$j]);
+                        $open = $dir < 0 ? [')', ']', '}'] : ['(', '[', '{'];
+                        $close = $dir < 0 ? ['(', '[', '{'] : [')', ']', '}'];
+                        if (in_array($kj, $open, true)) {
+                            $depth++;
+                        } elseif (in_array($kj, $close, true)) {
+                            if ($depth === 0) {
+                                break;
+                            }
+                            $depth--;
+                        } elseif ($depth === 0 && !in_array($kj, array_merge([T_VARIABLE, T_STRING], $member_ops), true)) {
+                            break;
+                        } elseif ($depth === 0 && in_array($kj, $member_ops, true)) {
+                            $refuse('assignment to an object or class property');
+                        }
+                    }
                 }
             }
         }

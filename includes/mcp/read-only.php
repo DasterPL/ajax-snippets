@@ -111,11 +111,15 @@ if (!function_exists('ajax_snippets_readonly_run')) {
      */
     function ajax_snippets_readonly_after_query($query)
     {
-        $q = ltrim(preg_replace('~^(\s|/\*.*?\*/|\()+~s', '', (string) $query));
-        if (preg_match('~^(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN)\b~i', $q) && !preg_match('~\bINTO\s+(OUT|DUMP)FILE\b~i', $q)) {
+        $q = ajax_snippets_readonly_sql_shape($query);
+        if ($q === null) {
+            return '';
+        }
+        $both = $q . "\n" . $query; // see ajax_snippets_readonly_filter_query
+        if (preg_match('~^(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN)\b~i', $q) && !preg_match('~\bINTO\s+(OUT|DUMP)FILE\b~i', $both)) {
             return $query;
         }
-        if (preg_match('~^SET\b~i', $q) && !preg_match('~\b(GLOBAL|PERSIST|PERSIST_ONLY|PASSWORD)\b|@@global~i', $q)) {
+        if (ajax_snippets_readonly_set_ok($q, $both)) {
             return $query;
         }
         global $wpdb;
@@ -135,13 +139,46 @@ if (!function_exists('ajax_snippets_readonly_run')) {
      * (CREATE/ALTER/DROP/TRUNCATE/RENAME, COMMIT, LOCK TABLES, SET autocommit,
      * CALL, LOAD DATA, INTO OUTFILE, ...) is refused.
      */
+    /**
+     * The statement as the checks should see it: comments become spaces and
+     * leading spaces and brackets go. Null when it holds an executable comment
+     * (MySQL /*! ... * /, MariaDB /*M! ... * /): the server runs those as code.
+     */
+    function ajax_snippets_readonly_sql_shape($query)
+    {
+        $query = (string) $query;
+        if (preg_match('~/\*M?!~', $query)) {
+            return null;
+        }
+        $q = preg_replace('~/\*.*?\*/|(#|--\s)[^\n]*~s', ' ', $query);
+        return ltrim($q, " \t\r\n(");
+    }
+
+    /**
+     * SET forms WordPress and plugins send per connection. Allow-listed, because
+     * MariaDB's SET STATEMENT ... FOR <statement> runs any statement, COMMIT too.
+     */
+    function ajax_snippets_readonly_set_ok($q, $both)
+    {
+        return preg_match('~^SET\s+(NAMES|CHARACTER\s+SET|CHARSET|@[A-Za-z_]|(SESSION\s+|LOCAL\s+|@@SESSION\.|@@LOCAL\.|@@)?'
+                . '(sql_mode|time_zone|group_concat_max_len|sql_big_selects|max_execution_time|max_statement_time'
+                . '|wait_timeout|innodb_lock_wait_timeout|lc_time_names|sql_safe_updates)\b)~i', $q)
+            && !preg_match('~\b(AUTOCOMMIT|TRANSACTION|GLOBAL|PERSIST|PERSIST_ONLY|PASSWORD|STATEMENT|ROLE|COMPLETION_TYPE)\b|@@global~i', $both);
+    }
+
     function ajax_snippets_readonly_filter_query($query)
     {
-        $q = ltrim(preg_replace('~^(\s|/\*.*?\*/|\()+~s', '', (string) $query));
+        $q = ajax_snippets_readonly_sql_shape($query);
+        if ($q === null) {
+            throw new \RuntimeException('Read-only: statement refused: executable comment /*! ... */');
+        }
+        // Forbidden words are looked for in both forms: comment stripping does not know about
+        // string literals, so SELECT '#' INTO OUTFILE ... hides the tail in the stripped form.
+        $both = $q . "\n" . $query;
         $ok = preg_match('~^(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN|WITH|INSERT|UPDATE|DELETE|REPLACE)\b~i', $q)
-            && !preg_match('~\bINTO\s+(OUT|DUMP)FILE\b~i', $q);
-        if (!$ok && preg_match('~^SET\b~i', $q)) {
-            $ok = !preg_match('~\b(AUTOCOMMIT|TRANSACTION|GLOBAL|PERSIST|PERSIST_ONLY|PASSWORD)\b|@@global~i', $q);
+            && !preg_match('~\bINTO\s+(OUT|DUMP)FILE\b~i', $both);
+        if (!$ok) {
+            $ok = ajax_snippets_readonly_set_ok($q, $both);
         }
         if (!$ok) {
             throw new \RuntimeException('Read-only: statement refused: ' . substr($q, 0, 120));
@@ -154,7 +191,8 @@ if (!function_exists('ajax_snippets_readonly_run')) {
                 throw new \RuntimeException('Read-only: statement refused: the database connection changed during the run: ' . substr($q, 0, 120));
             }
             foreach ($GLOBALS['ajax_snippets_readonly_nontx'] ?? [] as $table) {
-                if (preg_match('~(?<![A-Za-z0-9_$])' . preg_quote($table, '~') . '(?![A-Za-z0-9_$])~i', $q)) {
+                // The raw text: stripping comments could hide a table name.
+                if (preg_match('~(?<![A-Za-z0-9_$])' . preg_quote($table, '~') . '(?![A-Za-z0-9_$])~i', (string) $query)) {
                     throw new \RuntimeException(
                         'Read-only: statement refused: ' . $table . ' is not InnoDB and would keep the change: ' . substr($q, 0, 120)
                     );

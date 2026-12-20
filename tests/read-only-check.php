@@ -30,9 +30,9 @@ function check($name, $ok)
         $failures++;
     }
 }
+/** Runtime locks only: the snippets below write on purpose, which the source check would refuse first. */
 function ro($code)
 {
-    ajax_snippets_readonly_check_code("<?php\n" . $code);
     return ajax_snippets_readonly_run(function () use ($code) {
         return ajax_snippets_core_execute("<?php\n" . $code);
     })['return'];
@@ -88,7 +88,13 @@ try {
 check('DDL refused', $threw);
 check('DDL did not commit earlier writes', db_option('ajax_snippets_ro_probe') === 'before'
     && !$wpdb->get_var("SHOW TABLES LIKE 'ajax_snippets_ro_t'"));
-foreach (['COMMIT', 'SET autocommit = 1', 'LOCK TABLES wp_options WRITE', "SELECT 1 INTO OUTFILE '/tmp/x'"] as $sql) {
+foreach (['COMMIT', 'SET autocommit = 1', 'LOCK TABLES wp_options WRITE', "SELECT 1 INTO OUTFILE '/tmp/x'",
+    // Executable comments run as code on the server; plain comments must not hide a keyword.
+    '/*!CREATE TABLE ajax_snippets_ro_t2 */ SELECT 1 AS x', '/*M!COMMIT */ SELECT 1', "SELECT 'x' INTO/**/OUTFILE '/tmp/x'",
+    "SELECT 'x' INTO -- c\n OUTFILE '/tmp/x'", "SELECT '#' INTO OUTFILE '/tmp/x'",
+    // SET STATEMENT ... FOR runs any statement (red-team round 2); only known SET forms pass.
+    'SET STATEMENT max_statement_time=0 FOR COMMIT', 'SET @a = 1, autocommit = 1', 'SET completion_type = 2',
+    'SET foreign_key_checks = 0'] as $sql) {
     $threw = false;
     try {
         ro("global \$wpdb; \$wpdb->query(" . var_export($sql, true) . ");");
@@ -97,6 +103,8 @@ foreach (['COMMIT', 'SET autocommit = 1', 'LOCK TABLES wp_options WRITE', "SELEC
     }
     check("refused: $sql", $threw);
 }
+check('SET forms WordPress uses still pass', ro("global \$wpdb; return [\$wpdb->query('SET NAMES utf8mb4') !== false,"
+    . " \$wpdb->query(\"SET SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION'\") !== false, \$wpdb->query('SET @ro_x = 1') !== false];") === [true, true, true]);
 
 // An error in the snippet still rolls back.
 try {
@@ -192,11 +200,35 @@ foreach ([
     "\$f = 'exec'; \$f('id');", "array_map('system', ['id']);", "call_user_func('exec', 'id');",
     "(new ReflectionFunction('exec'))->invoke('id');", "new PDO('mysql:');", "\$x = new wpdb('u', 'p', 'd', 'h');",
     "global \$wpdb; \$wpdb->dbh->query('COMMIT');", "global \$wpdb; \$p = 'x'; return \$wpdb->\$p;",
-    "global \$wpdb; return ((array) \$wpdb)[\"\\0*\\0dbh\"];", "remove_all_filters('query');",
+    "remove_all_filters('query');",
     "global \$wp_filter; unset(\$wp_filter['query']);", "stream_wrapper_restore('file');", "mail('a@b.c', 's', 'b');",
     "\$c = curl_init();", "fsockopen('localhost', 25);", "use function exec as e; e('id');", "class_alias('PDO', 'P');",
     "tempnam('/tmp', 'x');", "register_shutdown_function(function () {});", "\$o = 'ReflectionFunction'; new \$o('exec');",
     "('ex' . 'ec')('id');", "ini_set('allow_url_include', '1');", "putenv('http_proxy=');",
+    // Hooks run after our filters or after the rollback: a later shutdown write, a query rewritten to COMMIT.
+    "add_action('shutdown', function () { update_option('blogname', 'x'); }, PHP_INT_MAX);",
+    "add_action('shutdown', function () { update_option('cron', []); }, PHP_INT_MAX);",
+    "add_filter('query', function (\$q) { return 'COMMIT'; }, PHP_INT_MAX);",
+    "add_filter('pre_wp_mail', '__return_null', PHP_INT_MAX);",
+    "\$GLOBALS['wp_' . 'filter']['query']->add_filter('query', 'strval', PHP_INT_MAX, 1);",
+    "global \$wp_actions; \$h = new WP_Hook();", "\$n = 'wp_' . 'filter'; global \$\$n;",
+    // Callback names built at runtime.
+    "array_map('remove_' . 'all_filters', ['query']);", "array_map(implode('', ['remove_', 'all_filters']), ['query']);",
+    "array_map('ex' . 'ec', ['id']);", "\$c = 'exec'; array_map(\$c, ['id']);", "usort(\$a, strrev('cexe'));",
+    "array_map(array: ['id'], callback: 'ex' . 'ec');", "\$a = ['ex' . 'ec', ['id']]; array_map(...\$a);",
+    "array_walk(\$x, [\$o, 'm' . 'x']);", "(new ArrayObject(['id']))->uasort('ex' . 'ec');",
+    "preg_replace_callback_array(['/x/' => 'ex' . 'ec'], 'x');", "map_deep(['id'], 'ex' . 'ec');",
+    // Red-team 2026-12-16: library code and code after the rollback (allow-list since then).
+    "global \$k; \$k = new class { public function __destruct() { update_option('blogname', 'x'); } };",
+    "\$e = wp_get_image_editor(ABSPATH . 'wp-admin/images/w-logo-blue.png'); \$e->save('/tmp/x.png');",
+    "require_once ABSPATH . WPINC . '/PHPMailer/PHPMailer.php'; \$m = new PHPMailer\\PHPMailer\\PHPMailer(true);",
+    "global \$wpdb; \$wpdb->query('SELECT 1');", "\$o = wc_get_order(1); \$o->save();", "\$o = wc_get_order(1); \$o->issue_refund();",
+    "global \$wpdb; \$wpdb->prefix = 'x';", "global \$wpdb; \$wpdb = null;", "\$o = new stdClass; \$o->a = 1;", "\$o->a++;",
+    "function f() {}", "class X {}", "include '/tmp/x.php';", "require ABSPATH . 'wp-config.php';", "exit;",
+    "unserialize('O:8:\"stdClass\":0:{}');", "maybe_unserialize('O:8:\"stdClass\":0:{}');", "apply_filters('the_content', 'x');",
+    "do_action('init');", "update_option('blogname', 'x');", "wp_insert_post([]);", "file_put_contents('/tmp/x', 'x');",
+    "\\Foo\\get_x();", "array_map('wp_get_image_editor', ['/x']);", "global \$phpmailer;", "\$f = 'get_option'; \$f('x');",
+    "usort(\$a, 'ex' . 'ec');", "wc_get_container()->get('x');", "return \"\${'wpdb'}\";",
 ] as $snippet) {
     $why = '';
     try {
@@ -214,6 +246,18 @@ foreach ([
     "\$o = function_exists('wc_get_order') ? wc_get_order(1) : null; return \$o ? \$o->get_status() : null;",
     "return wp_list_pluck(get_users(['role' => 'administrator']), 'user_login');",
     "\$fh = fopen(ABSPATH . 'wp-load.php', 'r'); \$l = fgets(\$fh); fclose(\$fh); return \$l;",
+    "return array_map('intval', array_filter(['1', '', '3']));", "\$a = [3, 1]; usort(\$a, fn (\$x, \$y) => \$x <=> \$y); return \$a;",
+    "return array_map(null, [1], [2]);", "return array_filter([1, 2], static function (\$v) { return \$v > 1; });",
+    "global \$wpdb; return \$wpdb->get_var('SELECT COUNT(*) FROM ' . \$wpdb->prefix . 'options');",
+    // The kind of thing the pilot sends.
+    "\$o = wc_get_order(1); return \$o ? [\$o->get_date_created() ? \$o->get_date_created()->date('Y-m-d') : null, \$o->get_meta('x')] : null;",
+    "\$q = new WP_Query(['posts_per_page' => 1]); return [\$q->found_posts, \$q->have_posts()];",
+    "return (new DateTime('now', new DateTimeZone('UTC')))->format('c');",
+    "\$r = new ReflectionFunction('get_option'); return [\$r->getFileName(), \$r->getStartLine()];",
+    "global \$wpdb; return \$wpdb->get_results(\$wpdb->prepare(\"SELECT * FROM {\$wpdb->options} WHERE option_name LIKE %s\", \$wpdb->esc_like('wc') . '%'));",
+    "\$x = []; \$x['a'] = 1; \$x['b'] ??= 2; \$i = 0; \$i++; return [\$x, \$i, _get_cron_array() !== null, WC()->payment_gateways()];",
+    "return array_map(fn (\$f) => basename(\$f), glob(WP_CONTENT_DIR . '/*.php'));",
+    "return [function_exists('wc_get_order'), is_callable('get_option')];",
 ] as $snippet) {
     $why = '';
     try {
@@ -231,6 +275,11 @@ ajax_snippets_readonly_run(function () { return 1; }, true);
 update_option('ajax_snippets_ro_sealed', 'written');
 $id = wp_insert_post(['post_title' => 'after the run', 'post_status' => 'publish']);
 ajax_snippets_mcp_audit_record(['caller_kind' => 'admin', 'action' => 'execute_read_only', 'code' => 'ro check', 'status' => 'ok']);
+// Executable comments hid a write from the after-request filter (red-team 2026-12-16).
+$wpdb->query("/*!INSERT INTO {$wpdb->options} (option_name, option_value, autoload) */ SELECT 'ajax_snippets_ro_sealed2', 'x', 'off'");
+$wpdb->query("/*!UPDATE {$wpdb->options} SET option_value = 'hacked' WHERE option_name = */ (SELECT 'ajax_snippets_ro_probe')");
+$wpdb->query("SET STATEMENT max_statement_time=0 FOR INSERT INTO {$wpdb->options} (option_name, option_value, autoload) VALUES ('ajax_snippets_ro_sealed3', 'x', 'off')");
+$sealed_comment = [db_option('ajax_snippets_ro_sealed2') ?? db_option('ajax_snippets_ro_sealed3'), db_option('ajax_snippets_ro_probe')];
 $sealed = [
     db_option('ajax_snippets_ro_sealed'),
     posts_count() === $posts,
@@ -246,6 +295,7 @@ foreach (['pre_wp_mail' => 'ajax_snippets_readonly_refuse_mail', 'pre_http_reque
 }
 ajax_snippets_readonly_io_unlock();
 check('after the run: writes dropped, mail and files refused, audit row and cron kept', $sealed === [null, true, false, false, 1, true]);
+check('after the run: writes in executable comments dropped', $sealed_comment[0] === null && $sealed_comment[1] !== 'hacked');
 $wpdb->query("DELETE FROM " . ajax_snippets_mcp_audit_table() . " WHERE code = 'ro check'");
 @unlink($keep);
 

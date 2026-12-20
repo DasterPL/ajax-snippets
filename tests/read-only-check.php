@@ -229,6 +229,9 @@ foreach ([
     "do_action('init');", "update_option('blogname', 'x');", "wp_insert_post([]);", "file_put_contents('/tmp/x', 'x');",
     "\\Foo\\get_x();", "array_map('wp_get_image_editor', ['/x']);", "global \$phpmailer;", "\$f = 'get_option'; \$f('x');",
     "usort(\$a, 'ex' . 'ec');", "wc_get_container()->get('x');", "return \"\${'wpdb'}\";",
+    // Imports rename refused names to allowed ones (2.17.1).
+    "use function \\exec as get_option; get_option('id');", "use function exec as get_option; get_option('id');",
+    "use PHPMailer\\PHPMailer\\PHPMailer as WP_Query; new WP_Query();", "use const PHP_VERSION as X;",
 ] as $snippet) {
     $why = '';
     try {
@@ -257,6 +260,7 @@ foreach ([
     "global \$wpdb; return \$wpdb->get_results(\$wpdb->prepare(\"SELECT * FROM {\$wpdb->options} WHERE option_name LIKE %s\", \$wpdb->esc_like('wc') . '%'));",
     "\$x = []; \$x['a'] = 1; \$x['b'] ??= 2; \$i = 0; \$i++; return [\$x, \$i, _get_cron_array() !== null, WC()->payment_gateways()];",
     "return array_map(fn (\$f) => basename(\$f), glob(WP_CONTENT_DIR . '/*.php'));",
+    "\$n = 1; return array_map(function (\$x) use (\$n) { return \$x + \$n; }, [1, 2]);",
     "return [function_exists('wc_get_order'), is_callable('get_option')];",
 ] as $snippet) {
     $why = '';

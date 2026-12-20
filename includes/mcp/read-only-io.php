@@ -388,6 +388,11 @@ if (!function_exists('ajax_snippets_readonly_io_lock')) {
             $prev = $i > 0 ? $kind($toks[$i - 1]) : null;
             $next = $i + 1 < $n ? $kind($toks[$i + 1]) : null;
 
+            // An import renames: use function \exec as get_option; then get_option() runs exec.
+            // Only a closure's use (...) is left.
+            if ($k === T_USE && $next !== '(') {
+                $refuse('use import (names may not be aliased)');
+            }
             if ($k === T_EVAL || $k === '`' || $k === T_EXIT || $k === T_GOTO || $k === T_DECLARE || $k === T_HALT_COMPILER) {
                 $refuse(is_string($k) ? 'backticks' : token_name($k));
             }

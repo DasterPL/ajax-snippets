@@ -67,6 +67,15 @@ if (!function_exists('ajax_snippets_readonly_run')) {
             ['pre_http_request', 'ajax_snippets_readonly_refuse_http', 1],
             ['filesystem_method', 'ajax_snippets_readonly_fs_method', 1],
             ['filesystem_method_file', 'ajax_snippets_readonly_fs_file', 2],
+            // No image editor: Imagick and GD write resized copies outside the file:// wrapper.
+            ['wp_image_editors', '__return_empty_array', 1],
+            // wp_die() would end the request past the finally blocks and the audit record.
+            ['wp_die_handler', 'ajax_snippets_readonly_die_handler', 1],
+            ['wp_die_ajax_handler', 'ajax_snippets_readonly_die_handler', 1],
+            ['wp_die_json_handler', 'ajax_snippets_readonly_die_handler', 1],
+            ['wp_die_jsonp_handler', 'ajax_snippets_readonly_die_handler', 1],
+            ['wp_die_xmlrpc_handler', 'ajax_snippets_readonly_die_handler', 1],
+            ['wp_die_xml_handler', 'ajax_snippets_readonly_die_handler', 1],
         ];
         foreach ($hooks as [$hook, $cb, $args]) {
             add_filter($hook, $cb, PHP_INT_MAX, $args);
@@ -95,6 +104,36 @@ if (!function_exists('ajax_snippets_readonly_run')) {
         }
     }
 
+    /** During a run, wp_die() throws instead of ending the request; afterwards WordPress's own handler. */
+    function ajax_snippets_readonly_die_handler($handler)
+    {
+        if (!array_key_exists('ajax_snippets_readonly_dbh', $GLOBALS)) {
+            return $handler;
+        }
+        return function ($message) {
+            if (is_wp_error($message)) {
+                $message = $message->get_error_message();
+            }
+            throw new \RuntimeException('Read-only: wp_die() during the run: ' . wp_strip_all_tags((string) $message));
+        };
+    }
+
+    /**
+     * For a request that ended inside a run (exit in library code): roll back
+     * before anything else writes, keep the locks. Safe to call when no run is open.
+     */
+    function ajax_snippets_readonly_abort()
+    {
+        if (!array_key_exists('ajax_snippets_readonly_dbh', $GLOBALS)) {
+            return;
+        }
+        global $wpdb;
+        remove_filter('query', 'ajax_snippets_readonly_filter_query', PHP_INT_MAX);
+        $wpdb->query('ROLLBACK');
+        unset($GLOBALS['ajax_snippets_readonly_nontx'], $GLOBALS['ajax_snippets_readonly_dbh']);
+        add_filter('query', 'ajax_snippets_readonly_after_query', PHP_INT_MAX, 1);
+    }
+
     /** The connection the next query will use (wpdb::__get exposes the protected dbh). */
     function ajax_snippets_readonly_dbh_id()
     {
@@ -116,7 +155,7 @@ if (!function_exists('ajax_snippets_readonly_run')) {
             return '';
         }
         $both = $q . "\n" . $query; // see ajax_snippets_readonly_filter_query
-        if (preg_match('~^(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN)\b~i', $q) && !preg_match('~\bINTO\s+(OUT|DUMP)FILE\b~i', $both)) {
+        if (preg_match('~^(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN)\b~i', $q) && !preg_match('~\b(OUT|DUMP)FILE\b~i', $both)) {
             return $query;
         }
         if (ajax_snippets_readonly_set_ok($q, $both)) {
@@ -173,10 +212,12 @@ if (!function_exists('ajax_snippets_readonly_run')) {
             throw new \RuntimeException('Read-only: statement refused: executable comment /*! ... */');
         }
         // Forbidden words are looked for in both forms: comment stripping does not know about
-        // string literals, so SELECT '#' INTO OUTFILE ... hides the tail in the stripped form.
+        // string literals, so SELECT '#' INTO OUTFILE ... hides the tail in the stripped form,
+        // and SELECT '/*', 1 INTO/**/OUTFILE splits INTO from OUTFILE in the raw one. The bare
+        // word is refused anywhere, even inside a string: no read needs it.
         $both = $q . "\n" . $query;
         $ok = preg_match('~^(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN|WITH|INSERT|UPDATE|DELETE|REPLACE)\b~i', $q)
-            && !preg_match('~\bINTO\s+(OUT|DUMP)FILE\b~i', $both);
+            && !preg_match('~\b(OUT|DUMP)FILE\b~i', $both);
         if (!$ok) {
             $ok = ajax_snippets_readonly_set_ok($q, $both);
         }

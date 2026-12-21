@@ -253,8 +253,29 @@ function ajax_snippets_mcp_with_runner(WP_REST_Request $request, $action, $code,
     }
 
     $start = (int) (microtime(true) * 1000);
+    // exit/die in library code skips the catch below; the call still gets its audit row.
+    $recorded = false;
+    register_shutdown_function(function () use (&$recorded, $admin, $action, $code, $start) {
+        if ($recorded) {
+            return;
+        }
+        if (function_exists('ajax_snippets_readonly_abort')) {
+            ajax_snippets_readonly_abort(); // else the row would go into the run's transaction and roll back
+        }
+        ajax_snippets_mcp_audit_record([
+            'caller_fp'   => $admin['fp'] ?? null,
+            'caller_kind' => 'admin',
+            'action'      => $action,
+            'code'        => (string) $code,
+            'status'      => 'error',
+            'error_type'  => 'exit',
+            'error_msg'   => 'The request ended inside the call (exit, die or a fatal error).',
+            'duration_ms' => (int) (microtime(true) * 1000) - $start,
+        ]);
+    });
     try {
         $result = $fn();
+        $recorded = true;
         $duration = (int) (microtime(true) * 1000) - $start;
         ajax_snippets_mcp_audit_record([
             'caller_fp'   => $admin['fp'] ?? null,
@@ -266,6 +287,7 @@ function ajax_snippets_mcp_with_runner(WP_REST_Request $request, $action, $code,
         ]);
         return rest_ensure_response($result);
     } catch (\Throwable $th) {
+        $recorded = true;
         $duration  = (int) (microtime(true) * 1000) - $start;
         $classified = ajax_snippets_classify_throwable($th);
         ajax_snippets_mcp_audit_record([

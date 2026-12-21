@@ -183,9 +183,10 @@ if (!function_exists('ajax_snippets_readonly_io_lock')) {
      * rollback), so the snippet may only reach code that reads:
      *   - PHP builtins from the list below (strings, arrays, math, dates, JSON,
      *     PCRE, reading files and directories);
-     *   - WordPress, WooCommerce and plugin functions whose name reads (get_*,
-     *     wp_get_*, wc_get_*, is_*, has_*, ...) or that are named below, minus
-     *     known writers;
+     *   - WordPress, WooCommerce and plugin functions named in the closed list
+     *     below, each reviewed for what it reaches (a reading name is not enough:
+     *     wc_get_template includes any file, wp_get_attachment_image_src can make
+     *     Imagick write a resized copy);
      *   - methods that read (get*, is*, has*, ..., $wpdb->prepare/esc_like,
      *     DateTime::format);
      *   - new: query, date, Reflection and directory-iterator classes, WC_Coupon,
@@ -197,9 +198,9 @@ if (!function_exists('ajax_snippets_readonly_io_lock')) {
      * destructors), assignments to object properties, exit, eval, backticks,
      * goto, declare, $GLOBALS, variable variables and every call through a name
      * computed at runtime.
-     * shortcut: a userland function or method is trusted on its reading name; one
-     * that writes files or runs a process behind a get_* name would get through.
-     * Upgrade: allow userland code by the file that declares it.
+     * shortcut: a method is trusted on its reading name (->get_*); one that writes
+     * files or runs a process behind such a name would get through. Upgrade: list
+     * methods per class like functions.
      *
      * @throws \RuntimeException naming the first refused construct and its line
      */
@@ -241,19 +242,48 @@ if (!function_exists('ajax_snippets_readonly_io_lock')) {
                 ucfirst ucwords uksort uniqid urldecode urlencode usort version_compare vsprintf wordwrap
             ')));
         }
-        $userland_named = array_flip(preg_split('~\s+~', trim('
-            wc wp_date current_time wp_timezone wp_timezone_string wp_strip_all_tags wp_json_encode
-            wp_list_pluck site_url home_url admin_url content_url plugins_url includes_url trailingslashit
-            untrailingslashit wp_upload_dir esc_html esc_attr esc_url sanitize_text_field sanitize_key
-            absint wp_parse_url wp_basename wp_trim_words strip_shortcodes user_can current_user_can
-            _get_cron_array wp_next_scheduled wp_cache_get count_users wp_load_alloptions
-            wp_sitemaps_get_server wc_price wc_format_decimal wc_attribute_taxonomy_name_by_id
-            number_format_i18n size_format human_time_diff mysql2date date_i18n wp_unslash
+        // Closed list, built from what the pilot called in its runs up to 21.12.2026. A name is added
+        // only after reading what it reaches. Left out on purpose: template loaders (wc_get_template*,
+        // get_template_part, load_template, get_header...: include any file), apply_filters/do_action
+        // (any callback), maybe_unserialize (object injection), get_plugin_data (loads translation
+        // files), wc_get_container (any service), wp_get_image_editor and HTML renderers.
+        $userland = array_flip(preg_split('~\s+~', trim('
+            get_option get_site_option get_network_option get_transient get_site_transient wp_load_alloptions
+            get_post_meta get_term_meta get_user_meta get_comment_meta get_metadata wp_cache_get
+            wp_using_ext_object_cache
+            get_post get_posts get_post_field get_post_status get_post_type get_post_mime_type get_post_types
+            get_post_type_object get_post_stati get_post_thumbnail_id get_page_by_path get_pages get_children
+            get_post_ancestors wp_get_post_parent_id get_the_title get_permalink get_page_template_slug
+            get_attached_file wp_get_attachment_url wp_get_attachment_metadata wp_get_attachment_image_src
+            wp_get_post_revisions wp_count_posts url_to_postid has_block strip_shortcodes wp_trim_words
+            get_terms get_term get_term_by get_the_terms wp_get_post_terms get_object_taxonomies get_taxonomies
+            get_taxonomy get_term_link wp_count_terms get_categories get_tags
+            get_comments get_comment wp_count_comments
+            get_users get_userdata get_user_by get_the_author_meta count_users user_can current_user_can
+            wp_roles get_role get_current_user_id
+            wp_get_theme wp_get_themes get_template get_stylesheet get_template_directory get_stylesheet_directory
+            get_theme_root get_theme_mods get_theme_mod wp_get_custom_css get_plugins get_mu_plugins get_dropins
+            is_plugin_active is_plugin_active_for_network get_file_data
+            get_nav_menu_locations wp_get_nav_menus wp_get_nav_menu_items get_registered_nav_menus
+            _get_cron_array wp_next_scheduled wp_get_scheduled_event wp_get_schedules has_filter has_action
+            did_action
+            get_bloginfo get_locale is_multisite get_current_blog_id get_main_site_id get_sites get_blog_details
+            get_blog_option site_url home_url admin_url content_url plugins_url includes_url get_site_url
+            get_home_url wp_upload_dir wp_get_upload_dir wp_sitemaps_get_server wp_get_environment_type
+            is_wp_error
+            wp_date current_time wp_timezone wp_timezone_string date_i18n mysql2date human_time_diff
+            number_format_i18n size_format wp_json_encode wp_list_pluck wp_strip_all_tags esc_html esc_attr
+            esc_url sanitize_text_field sanitize_key absint wp_parse_url wp_basename trailingslashit
+            untrailingslashit wp_unslash wp_check_filetype
+            wc wc_get_order wc_get_orders wc_get_order_notes wc_get_order_statuses wc_get_order_status_name
+            wc_get_product wc_get_products wc_get_product_terms wc_get_product_id_by_sku wc_get_page_id
+            wc_get_attribute_taxonomies wc_attribute_taxonomy_name_by_id wc_price wc_format_decimal
+            wc_get_is_paid_statuses
+            wcs_get_subscription wcs_get_subscriptions wcs_get_subscriptions_for_order
+            pll_get_post_language pll_get_post_translations
+            get_field acf_get_field acf_get_options_pages
+            get_rocket_option get_rocket_cache_ignored_parameters
         ')));
-        // Reading names that still reach a writer.
-        // wc_get_container()->get() hands out any WooCommerce service object.
-        $userland_denied = ['wp_get_image_editor' => 1, 'wc_get_container' => 1];
-        $userland_prefix = '~^(get_|wp_get_|wc_get_|wcs_get_|pll_get_|acf_get_|is_|wp_is_|wc_is_|has_|wp_count_|count_|wp_using_)~i';
         // Case-sensitive on purpose: getFoo/get_foo/isFoo pass, issue_refund and GET_X do not.
         $method_ok = '~^((get|is|has|can|needs)(_|[A-Z])\w*|get|count|exists|esc_like|prepare|format|date|xpath|have_posts'
             . '|payment_gateways|createFromFormat|offsetGet|offsetExists|current|key|valid)$~';
@@ -267,7 +297,8 @@ if (!function_exists('ajax_snippets_readonly_io_lock')) {
         $global_ok = ['$wpdb' => 1, '$wp_roles' => 1, '$wp_version' => 1, '$wp_db_version' => 1, '$wp_query' => 1,
             '$post' => 1, '$table_prefix' => 1];
         $hint = ' Read-only snippets may call PHP builtins for strings, arrays, dates, JSON and file reads, WordPress and'
-            . ' plugin functions that read (get_*, wc_get_*, is_*, has_*, ...), getters (->get_*), $wpdb->get_results/'
+            . ' plugin functions from a closed list (get_option, get_post_meta, get_posts, wc_get_orders, get_plugins, ...;'
+            . ' ask for a missing one to be added), getters (->get_*), $wpdb->get_results/'
             . 'get_var/get_col/get_row/prepare, new WP_Query/DateTime/Reflection*, global $wpdb. No classes, named functions,'
             . ' property assignments or names computed at runtime.';
 
@@ -305,7 +336,7 @@ if (!function_exists('ajax_snippets_readonly_io_lock')) {
         $kind = function ($t) { return is_array($t) ? $t[0] : $t; };
 
         // Whether a function name may be called (or passed as a callback).
-        $fn_allowed = function ($name) use ($builtin, $userland_named, $userland_denied, $userland_prefix) {
+        $fn_allowed = function ($name) use ($builtin, $userland) {
             $lc = strtolower(ltrim($name, '\\'));
             if (!function_exists($lc)) {
                 return false;
@@ -313,7 +344,7 @@ if (!function_exists('ajax_snippets_readonly_io_lock')) {
             if ((new \ReflectionFunction($lc))->isInternal()) {
                 return isset($builtin[$lc]);
             }
-            return !isset($userland_denied[$lc]) && (isset($userland_named[$lc]) || preg_match($userland_prefix, $lc));
+            return isset($userland[$lc]);
         };
         // Arguments of the call whose '(' is at $start: [label|null|'...', tokens] each.
         $split_args = function ($start) use (&$toks, $n, $kind) {

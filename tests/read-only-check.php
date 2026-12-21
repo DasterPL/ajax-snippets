@@ -92,6 +92,8 @@ foreach (['COMMIT', 'SET autocommit = 1', 'LOCK TABLES wp_options WRITE', "SELEC
     // Executable comments run as code on the server; plain comments must not hide a keyword.
     '/*!CREATE TABLE ajax_snippets_ro_t2 */ SELECT 1 AS x', '/*M!COMMIT */ SELECT 1', "SELECT 'x' INTO/**/OUTFILE '/tmp/x'",
     "SELECT 'x' INTO -- c\n OUTFILE '/tmp/x'", "SELECT '#' INTO OUTFILE '/tmp/x'",
+    // A string opening a comment splits INTO from OUTFILE in the raw text (red-team round 3).
+    "SELECT '/*', 1 INTO/**/OUTFILE '/tmp/x'", "SELECT '/*', 1 INTO/**/DUMPFILE '/tmp/x'",
     // SET STATEMENT ... FOR runs any statement (red-team round 2); only known SET forms pass.
     'SET STATEMENT max_statement_time=0 FOR COMMIT', 'SET @a = 1, autocommit = 1', 'SET completion_type = 2',
     'SET foreign_key_checks = 0'] as $sql) {
@@ -120,6 +122,16 @@ $put  = ro("WP_Filesystem(); global \$wp_filesystem; return [\$wp_filesystem->pu
 check('WP_Filesystem cannot write, can read', $put === [false, true] && !file_exists($file));
 ro("wp_cache_set('ro_key', 'v', 'ro_group'); return wp_cache_get('ro_key', 'ro_group');");
 check('object cache writes stay in the run', wp_cache_get('ro_key', 'ro_group') === false);
+// Imagick/GD write resized copies past the file:// wrapper (red-team round 3): no editor during a run.
+check('no image editor in the run', is_wp_error(ro("return wp_get_image_editor(ABSPATH . 'wp-admin/images/w-logo-blue.png');")));
+check('image editor back after the run', !is_wp_error(wp_get_image_editor(ABSPATH . 'wp-admin/images/w-logo-blue.png')));
+$why = '';
+try {
+    ro("update_option('ajax_snippets_ro_probe', 'die'); wp_die('stop');");
+} catch (\RuntimeException $e) {
+    $why = $e->getMessage();
+}
+check('wp_die throws in the run and rolls back', strpos($why, 'wp_die()') !== false && db_option('ajax_snippets_ro_probe') === 'before');
 
 // After the run the connection is back to normal: writes outside are kept.
 update_option('ajax_snippets_ro_probe', 'kept');
@@ -232,6 +244,10 @@ foreach ([
     // Imports rename refused names to allowed ones (2.17.1).
     "use function \\exec as get_option; get_option('id');", "use function exec as get_option; get_option('id');",
     "use PHPMailer\\PHPMailer\\PHPMailer as WP_Query; new WP_Query();", "use const PHP_VERSION as X;",
+    // Reading names that include files or render (red-team round 3): closed list since 2.17.3.
+    "wc_get_template('wp-mail.php', [], '', ABSPATH);", "wc_get_template_html('x.php');", "get_template_part('x');",
+    "load_template(ABSPATH . 'wp-mail.php');", "get_header();", "get_plugin_data(ABSPATH . 'wp-mail.php');",
+    "wc_get_gallery_image_html(5);", "is_admin();", "wp_is_mobile();", "get_search_form();",
 ] as $snippet) {
     $why = '';
     try {
@@ -302,6 +318,20 @@ check('after the run: writes dropped, mail and files refused, audit row and cron
 check('after the run: writes in executable comments dropped', $sealed_comment[0] === null && $sealed_comment[1] !== 'hacked');
 $wpdb->query("DELETE FROM " . ajax_snippets_mcp_audit_table() . " WHERE code = 'ro check'");
 @unlink($keep);
+
+// exit in library code ends the request past every finally (red-team round 3): the call still gets
+// its audit row, and the run's writes are rolled back first. Needs its own process.
+$probe = db_option('ajax_snippets_ro_probe');
+$child = sys_get_temp_dir() . '/ajax-snippets-ro-exit.php';
+file_put_contents($child, '<?php $_SERVER["HTTP_HOST"] = "localhost"; require ' . var_export($argv[1] . '/wp-load.php', true) . ';'
+    . ' ajax_snippets_mcp_with_runner(new WP_REST_Request("POST", "/x"), "execute_read_only", "ro exit check", function () {'
+    . ' return ajax_snippets_readonly_run(function () { update_option("ajax_snippets_ro_probe", "exit"); exit; }, true); });');
+exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($child) . ' 2>&1', $child_out);
+unlink($child);
+$row = $wpdb->get_row("SELECT status, error_type FROM " . ajax_snippets_mcp_audit_table() . " WHERE code = 'ro exit check'", ARRAY_A);
+check('exit inside a run: audit row kept, write rolled back ' . implode(' ', $child_out),
+    $row === ['status' => 'error', 'error_type' => 'exit'] && db_option('ajax_snippets_ro_probe') === $probe);
+$wpdb->query("DELETE FROM " . ajax_snippets_mcp_audit_table() . " WHERE code = 'ro exit check'");
 
 delete_option('ajax_snippets_ro_probe');
 delete_option('ajax_snippets_ro_new');

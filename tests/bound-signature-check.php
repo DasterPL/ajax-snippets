@@ -11,6 +11,8 @@
 define('ABSPATH', __DIR__ . '/');
 const AJAX_SNIPPETS_MCP_OPT_FP         = 'ajax_snippets_mcp_fp';
 const AJAX_SNIPPETS_MCP_OPT_ADMIN_KEYS = 'ajax_snippets_mcp_admin_keys';
+const AJAX_SNIPPETS_MCP_OPT_READ_ONLY_KEYS = 'ajax_snippets_mcp_read_only_keys';
+const AJAX_SNIPPETS_MCP_REST_NS        = 'ajax-snippets/v1';
 const AJAX_SNIPPETS_MCP_OPT_SECRET_KEY = 'ajax_snippets_mcp_secret_key';
 const AJAX_SNIPPETS_MCP_MAX_SKEW       = 60;
 const AJAX_SNIPPETS_MCP_NONCE_TTL      = 300;
@@ -135,6 +137,26 @@ expect_result('bound request, first delivery', $once, true);
 expect_result('bound request, second delivery (replay on the same site)', $once, false);
 
 expect_result('unbound request from an older bridge', signed_request($sk, $adminFp, null), !$strict);
+
+// A read-only key: same signature check, but only the read routes.
+$entry = ['fp' => $adminFp, 'pubkey' => base64_encode($pk), 'label' => 'test'];
+$expectRoutes = function ($label, array $allowed) use ($sk, $adminFp, $siteA) {
+    global $failed;
+    $admin = ajax_snippets_mcp_verify_admin_request(signed_request($sk, $adminFp, $siteA));
+    foreach (['execute-read-only', 'fs/list', 'fs/read', 'fs/grep', 'execute', 'batch/init', 'batch/next',
+              'batch/status', 'fs/write', 'fs/edit', 'FS/READ', 'added-later'] as $r) {
+        $may = ajax_snippets_mcp_key_may_call($admin, '/ajax-snippets/v1/' . $r);
+        $ok = $may === ($allowed === ['*'] || in_array($r, $allowed, true));
+        if (!$ok) { $failed = true; }
+        echo ($ok ? 'ok: ' : 'FAIL: ') . "{$label}: {$r} -> " . ($may ? 'allowed' : 'refused') . "\n";
+    }
+};
+$reads = ['execute-read-only', 'fs/list', 'fs/read', 'fs/grep'];
+$expectRoutes('full key', ['*']);
+$GLOBALS['options'][AJAX_SNIPPETS_MCP_OPT_READ_ONLY_KEYS] = json_encode([$entry]);
+$expectRoutes('key in both lists', $reads);
+$GLOBALS['options'][AJAX_SNIPPETS_MCP_OPT_ADMIN_KEYS] = '[]';
+$expectRoutes('read-only key', $reads);
 
 $GLOBALS['options'][AJAX_SNIPPETS_MCP_OPT_FP] = '';
 expect_result('bound request when the site has no identity yet', signed_request($sk, $adminFp, $siteA), false);

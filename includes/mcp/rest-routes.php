@@ -210,6 +210,9 @@ function ajax_snippets_mcp_rest_permission(WP_REST_Request $request)
     } catch (\Throwable $e) {
         return new WP_Error('mcp_unauthorized', $e->getMessage(), ['status' => 401]);
     }
+    if (!ajax_snippets_mcp_key_may_call($admin, $request->get_route())) {
+        return new WP_Error('mcp_read_only_key', 'This key may only read on this site.', ['status' => 403]);
+    }
 
     // Async key refresh if the bridge says it has a newer version.
     $remoteVersion = (int) $request->get_header('x_mcp_keys_version');

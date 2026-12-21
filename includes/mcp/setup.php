@@ -35,6 +35,8 @@ const AJAX_SNIPPETS_MCP_OPT_PUBKEY        = 'ajax_snippets_mcp_pubkey';
 const AJAX_SNIPPETS_MCP_OPT_FP            = 'ajax_snippets_mcp_fp';
 const AJAX_SNIPPETS_MCP_OPT_STATUS        = 'ajax_snippets_mcp_status';
 const AJAX_SNIPPETS_MCP_OPT_ADMIN_KEYS    = 'ajax_snippets_mcp_admin_keys';
+// Apart from the keys above, so a plugin rolled back to < 2.18.0 does not find them and take them for full keys.
+const AJAX_SNIPPETS_MCP_OPT_READ_ONLY_KEYS = 'ajax_snippets_mcp_read_only_keys';
 const AJAX_SNIPPETS_MCP_OPT_KEYS_VERSION  = 'ajax_snippets_mcp_admin_keys_version';
 const AJAX_SNIPPETS_MCP_OPT_KEYS_UPDATED  = 'ajax_snippets_mcp_admin_keys_updated';
 const AJAX_SNIPPETS_MCP_OPT_RUN_AS_USER        = 'ajax_snippets_mcp_run_as_user';

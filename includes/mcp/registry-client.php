@@ -150,23 +150,26 @@ function ajax_snippets_mcp_registry_refresh_admin_keys($force = false)
     if (!is_array($resp) || !isset($resp['keys']) || !is_array($resp['keys'])) {
         return false;
     }
-    $clean = [];
-    foreach ($resp['keys'] as $k) {
-        if (!is_array($k)) {
-            continue;
+    $lists = ['keys' => [], 'read_only_keys' => []];
+    foreach ($lists as $field => $_) {
+        // A registry older than the readonly role sends no read_only_keys.
+        foreach (is_array($resp[$field] ?? null) ? $resp[$field] : [] as $k) {
+            if (!is_array($k)) {
+                continue;
+            }
+            $fp     = isset($k['fp']) ? (string) $k['fp'] : '';
+            $pubkey = isset($k['pubkey']) ? (string) $k['pubkey'] : '';
+            if ($fp === '' || $pubkey === '') {
+                continue;
+            }
+            $lists[$field][] = [
+                'fp'     => strtolower($fp),
+                'pubkey' => $pubkey,
+                'label'  => isset($k['label']) ? (string) $k['label'] : null,
+            ];
         }
-        $fp     = isset($k['fp']) ? (string) $k['fp'] : '';
-        $pubkey = isset($k['pubkey']) ? (string) $k['pubkey'] : '';
-        if ($fp === '' || $pubkey === '') {
-            continue;
-        }
-        $clean[] = [
-            'fp'     => strtolower($fp),
-            'pubkey' => $pubkey,
-            'label'  => isset($k['label']) ? (string) $k['label'] : null,
-        ];
     }
-    ajax_snippets_mcp_store_admin_keys($clean, (int) ($resp['version'] ?? 0));
+    ajax_snippets_mcp_store_admin_keys($lists['keys'], $lists['read_only_keys'], (int) ($resp['version'] ?? 0));
     return true;
 }
 

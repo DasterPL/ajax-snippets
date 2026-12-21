@@ -58,6 +58,14 @@ When revealed, the admin menu adds three pages:
 - **Items / AJAX**: how many items per request.
 - **Pause/Resume**: pause and continue after a page refresh.
 
+## Read-only keys (MCP)
+
+A key with the registry role `readonly` is accepted only on `/execute-read-only`,
+`/fs/list`, `/fs/read` and `/fs/grep`; every other signed route answers 403. The
+site checks this itself, so it holds without the bridge. The registry sends such
+keys in a separate field (`read_only_keys`), which plugins before 2.18.0 ignore.
+A read-only key can still read secrets (`wp-config.php`, the database).
+
 ## Read-only runs (MCP)
 
 `POST /wp-json/ajax-snippets/v1/execute-read-only` runs a snippet like

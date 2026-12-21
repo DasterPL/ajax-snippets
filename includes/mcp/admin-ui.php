@@ -127,7 +127,10 @@ function ajax_snippets_mcp_render_admin_page()
     $status        = (string) get_option(AJAX_SNIPPETS_MCP_OPT_STATUS, 'unregistered');
     $keys_version  = (int) get_option(AJAX_SNIPPETS_MCP_OPT_KEYS_VERSION, 0);
     $keys_updated  = (int) get_option(AJAX_SNIPPETS_MCP_OPT_KEYS_UPDATED, 0);
-    $admin_keys    = ajax_snippets_mcp_get_cached_admin_keys();
+    $admin_keys    = array_merge(
+        ajax_snippets_mcp_get_cached_admin_keys(),
+        array_map(static function ($k) { return ['read_only' => true] + $k; }, ajax_snippets_mcp_get_cached_admin_keys(true))
+    );
     $run_as_user   = (int) get_option(AJAX_SNIPPETS_MCP_OPT_RUN_AS_USER, 1);
     $admins        = get_users(['role' => 'administrator', 'fields' => ['ID', 'display_name', 'user_login']]);
     // A saved ID that is no longer an administrator (deleted, demoted) has no
@@ -297,7 +300,7 @@ function ajax_snippets_mcp_render_admin_page()
                 <tbody>
                     <?php foreach ($admin_keys as $k): ?>
                         <tr>
-                            <td><?php echo esc_html((string) ($k['label'] ?? '—')); ?></td>
+                            <td><?php echo esc_html((string) ($k['label'] ?? '—')); ?><?php if (!empty($k['read_only'])) { echo ' (' . esc_html__('read only', 'ajax-snippets') . ')'; } ?></td>
                             <td><code><?php echo esc_html(substr((string) $k['fp'], 0, 16) . '…'); ?></code></td>
                         </tr>
                     <?php endforeach; ?>

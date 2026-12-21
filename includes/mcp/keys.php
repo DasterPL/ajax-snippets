@@ -11,6 +11,7 @@ defined('ABSPATH') || exit;
  *   ajax_snippets_mcp_pubkey       base64(pubkey, 32B)
  *   ajax_snippets_mcp_fp           sha256(pubkey) hex
  *   ajax_snippets_mcp_admin_keys         JSON list of admin pubkeys (cached from registry)
+ *   ajax_snippets_mcp_read_only_keys     the same for keys accepted on read routes only
  *   ajax_snippets_mcp_admin_keys_version monotonic integer from registry
  *   ajax_snippets_mcp_origin_host_hash   sha256(canonical home host) at key-generation time.
  *     Stored as hex — NOT a URL — so WP staging search-replace never rewrites it.
@@ -139,6 +140,7 @@ function ajax_snippets_mcp_wipe_keypair()
     delete_option(AJAX_SNIPPETS_MCP_OPT_PUBKEY);
     delete_option(AJAX_SNIPPETS_MCP_OPT_FP);
     delete_option(AJAX_SNIPPETS_MCP_OPT_ADMIN_KEYS);
+    delete_option(AJAX_SNIPPETS_MCP_OPT_READ_ONLY_KEYS);
     delete_option(AJAX_SNIPPETS_MCP_OPT_KEYS_VERSION);
     delete_option(AJAX_SNIPPETS_MCP_OPT_KEYS_UPDATED);
     delete_option(AJAX_SNIPPETS_MCP_OPT_REGISTERED_URL);
@@ -228,7 +230,7 @@ function ajax_snippets_mcp_sign_request($method, $path, $body)
 
 /**
  * Verify a signed incoming request against the cached admin pubkey list.
- * Returns the matched admin entry (with fp, label) on success, throws on failure.
+ * Returns the matched admin entry (with fp, label, read_only) on success, throws on failure.
  *
  * @throws \RuntimeException
  */
@@ -306,30 +308,47 @@ function ajax_snippets_mcp_verify_admin_request(WP_REST_Request $request)
 
 function ajax_snippets_mcp_find_admin_pubkey($fp)
 {
-    $keys = ajax_snippets_mcp_get_cached_admin_keys();
-    foreach ($keys as $k) {
-        if (isset($k['fp']) && strtolower($k['fp']) === strtolower($fp)) {
-            return $k;
+    // Read-only keys first: a key found in both lists gets the smaller right.
+    foreach ([true, false] as $readOnly) {
+        foreach (ajax_snippets_mcp_get_cached_admin_keys($readOnly) as $k) {
+            if (isset($k['fp']) && strtolower($k['fp']) === strtolower($fp)) {
+                return ['read_only' => $readOnly] + $k;
+            }
         }
     }
     return null;
 }
 
 /**
+ * Whether a verified key may call this route. A read-only key gets the listed
+ * routes and nothing else, so a route added later is closed to it.
+ */
+function ajax_snippets_mcp_key_may_call(array $admin, $route)
+{
+    return empty($admin['read_only']) || in_array($route, [
+        '/' . AJAX_SNIPPETS_MCP_REST_NS . '/execute-read-only',
+        '/' . AJAX_SNIPPETS_MCP_REST_NS . '/fs/list',
+        '/' . AJAX_SNIPPETS_MCP_REST_NS . '/fs/read',
+        '/' . AJAX_SNIPPETS_MCP_REST_NS . '/fs/grep',
+    ], true);
+}
+
+/**
  * @return list<array{fp:string,pubkey:string,label:?string}>
  */
-function ajax_snippets_mcp_get_cached_admin_keys()
+function ajax_snippets_mcp_get_cached_admin_keys($readOnly = false)
 {
-    $raw = get_option(AJAX_SNIPPETS_MCP_OPT_ADMIN_KEYS, '[]');
+    $raw = get_option($readOnly ? AJAX_SNIPPETS_MCP_OPT_READ_ONLY_KEYS : AJAX_SNIPPETS_MCP_OPT_ADMIN_KEYS, '[]');
     $decoded = json_decode($raw, true);
     return is_array($decoded) ? array_values($decoded) : [];
 }
 
-function ajax_snippets_mcp_store_admin_keys(array $keys, $version)
+function ajax_snippets_mcp_store_admin_keys(array $keys, array $readOnlyKeys, $version)
 {
     // autoload=no: these are only read inside the REST permission_callback, so
     // they should not be loaded into memory on every front-end page request.
     update_option(AJAX_SNIPPETS_MCP_OPT_ADMIN_KEYS, wp_json_encode($keys), false);
+    update_option(AJAX_SNIPPETS_MCP_OPT_READ_ONLY_KEYS, wp_json_encode($readOnlyKeys), false);
     update_option(AJAX_SNIPPETS_MCP_OPT_KEYS_VERSION, (int) $version, false);
     update_option(AJAX_SNIPPETS_MCP_OPT_KEYS_UPDATED, time(), false);
 }
